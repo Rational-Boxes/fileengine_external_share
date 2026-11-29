@@ -39,10 +39,20 @@ THE CACHE IS WHAT MAKES A PER-REQUEST CHECK AFFORDABLE, and it is also the
 revocation LATENCY: a signed-out token keeps working here for at most
 ``AUTH_REVOCATION_CACHE_TTL_SECONDS`` (default 5), against the whole token
 lifetime it used to get. Set it to 0 to ask Redis every time.
+
+THE PER-USER REVOCATION EPOCH (``permits_user``). Suspending a user in a tenant
+(ldap_manager ``POST /internal/users/suspend``) writes
+``auth:revoked_user:{tenant}:{subject}`` = the Unix second it happened, for the
+uid and the mail. A bridge JWT acting in that tenant whose ``iat`` is at or
+before that second is refused, so sessions already issued die with the
+suspension instead of running to their ``exp``; a token with no ``iat`` is
+refused whenever the key exists. Same fail-closed policy, same cache window,
+same ``AUTH_REVOCATION_ENABLED`` switch as the jti check.
 """
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 from typing import Callable, Optional
@@ -67,6 +77,25 @@ def _int(name: str, default: int) -> int:
         return default
 
 
+# What an epoch lookup returns when the key does not exist (no suspension).
+# ``None`` stays "could not be established", exactly as for the jti lookup.
+NO_EPOCH = -1
+
+
+def _norm(value: object) -> str:
+    return str(value or "").strip().lower()
+
+
+def _as_seconds(iat: object) -> Optional[float]:
+    """A token's ``iat`` as a number, or None when it has no usable one."""
+    if iat is None or isinstance(iat, bool):
+        return None
+    try:
+        return float(iat)
+    except (TypeError, ValueError):
+        return None
+
+
 class RevocationChecker:
     """Is a bridge token bearing this ``jti`` still honoured?
 
@@ -77,6 +106,7 @@ class RevocationChecker:
     """
 
     KEY_PREFIX = "auth:revoked:"
+    USER_KEY_PREFIX = "auth:revoked_user:"
 
     def __init__(
         self,
@@ -86,6 +116,7 @@ class RevocationChecker:
         fail_open: bool = False,
         max_cache_entries: int = 100_000,
         lookup: Optional[Callable[[str], Optional[bool]]] = None,
+        epoch_lookup: Optional[Callable[[str], Optional[int]]] = None,
         host: str = "localhost",
         port: int = 6379,
         password: str = "",
@@ -97,17 +128,24 @@ class RevocationChecker:
         self.max_cache_entries = max_cache_entries
         self._host, self._port, self._password, self._db = host, port, password, db
         self._lookup = lookup or self._redis_lookup
+        self._epoch_lookup = epoch_lookup or self._redis_epoch_lookup
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[bool, float]] = {}
+        self._epoch_cache: dict[str, tuple[int, float]] = {}
         self._client = None
 
     @classmethod
-    def from_env(cls, lookup: Optional[Callable[[str], Optional[bool]]] = None) -> "RevocationChecker":
+    def from_env(
+        cls,
+        lookup: Optional[Callable[[str], Optional[bool]]] = None,
+        epoch_lookup: Optional[Callable[[str], Optional[int]]] = None,
+    ) -> "RevocationChecker":
         return cls(
             enabled=_flag("AUTH_REVOCATION_ENABLED", True),
             cache_ttl=_int("AUTH_REVOCATION_CACHE_TTL_SECONDS", 5),
             fail_open=_flag("AUTH_REVOCATION_FAIL_OPEN", False),
             lookup=lookup,
+            epoch_lookup=epoch_lookup,
             host=os.environ.get("FILEENGINE_REDIS_HOST", "localhost"),
             port=_int("FILEENGINE_REDIS_PORT", 6379),
             password=os.environ.get("FILEENGINE_REDIS_PASSWORD", ""),
@@ -129,6 +167,43 @@ class RevocationChecker:
             return self.fail_open  # unknown: refuse unless told otherwise
         return not revoked
 
+    def permits_user(self, tenant: str, subject: str, iat: object) -> bool:
+        """May a bridge token for ``subject``, issued at ``iat``, act in ``tenant``?
+
+        Refused when ``auth:revoked_user:{tenant}:{subject}`` exists and ``iat``
+        is missing or at/before its value. A token with no subject cannot name a
+        suspended user and is permitted (identity resolution refuses it anyway).
+        """
+        if not self.enabled:
+            return True
+        subject_n = _norm(subject)
+        if not subject_n:
+            return True
+        epoch = self._check_epoch(self.USER_KEY_PREFIX + _norm(tenant) + ":" + subject_n)
+        if epoch is None:
+            return self.fail_open  # unknown: refuse unless told otherwise
+        if epoch < 0:
+            return True  # no suspension recorded
+        issued = _as_seconds(iat)
+        if issued is None:
+            return False
+        return issued > epoch
+
+    def _check_epoch(self, key: str) -> Optional[int]:
+        now = time.time()
+        if self.cache_ttl > 0:
+            with self._lock:
+                hit = self._epoch_cache.get(key)
+                if hit is not None and hit[1] > now:
+                    return hit[0]
+        epoch = self._epoch_lookup(key)
+        if epoch is not None and self.cache_ttl > 0:
+            with self._lock:
+                if len(self._epoch_cache) >= self.max_cache_entries:
+                    self._prune_cache_locked(self._epoch_cache, now)
+                self._epoch_cache[key] = (epoch, now + self.cache_ttl)
+        return epoch
+
     def _check(self, jti: str) -> Optional[bool]:
         now = time.time()
         if self.cache_ttl > 0:
@@ -148,12 +223,15 @@ class RevocationChecker:
         return verdict
 
     def _prune_locked(self, now: float) -> None:
-        for k in [k for k, v in self._cache.items() if v[1] <= now]:
-            del self._cache[k]
+        self._prune_cache_locked(self._cache, now)
+
+    def _prune_cache_locked(self, cache: dict, now: float) -> None:
+        for k in [k for k, v in cache.items() if v[1] <= now]:
+            del cache[k]
         # Everything left is live, so there is no principled entry to evict.
         # Dropping the lot only costs a re-fetch; unbounded growth would not.
-        if len(self._cache) >= self.max_cache_entries:
-            self._cache.clear()
+        if len(cache) >= self.max_cache_entries:
+            cache.clear()
 
     # -- redis backend -----------------------------------------------------
 
@@ -175,6 +253,31 @@ class RevocationChecker:
             # broken one.
             self._client = None
             return None
+
+    def _redis_epoch_lookup(self, key: str) -> Optional[int]:
+        """The epoch stored at ``key``; ``NO_EPOCH`` if absent; None if unknown."""
+        if redis is None:
+            return None
+        try:
+            if self._client is None:
+                self._client = redis.Redis(
+                    host=self._host, port=self._port,
+                    password=self._password or None, db=self._db,
+                    socket_timeout=2, socket_connect_timeout=2,
+                    decode_responses=True,
+                )
+            raw = self._client.get(key)
+        except Exception:
+            self._client = None
+            return None
+        if raw is None:
+            return NO_EPOCH
+        try:
+            return int(float(raw))
+        except (TypeError, ValueError):
+            # The key exists but is not a number we can compare against. It
+            # still says "this user was suspended": refuse every token.
+            return sys.maxsize
 
     def healthy(self) -> bool:
         """True if the denylist answers. For a readiness probe / startup log."""
@@ -198,6 +301,7 @@ class RevocationChecker:
     def clear_cache(self) -> None:
         with self._lock:
             self._cache.clear()
+            self._epoch_cache.clear()
 
 
 # Process-wide default, built lazily so importing this module never touches the
@@ -218,6 +322,11 @@ def default_checker() -> RevocationChecker:
 def permits(jti: str) -> bool:
     """Convenience wrapper over the process-wide checker."""
     return default_checker().permits(jti)
+
+
+def permits_user(tenant: str, subject: str, iat: object) -> bool:
+    """Convenience wrapper over the process-wide checker."""
+    return default_checker().permits_user(tenant, subject, iat)
 
 
 def reset_default() -> None:

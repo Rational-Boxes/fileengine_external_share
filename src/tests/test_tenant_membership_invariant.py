@@ -93,6 +93,7 @@ def test_get_caller_forbids_a_tenant_the_token_does_not_attest(monkeypatch):
     secret = "s3cret"
     monkeypatch.setattr(token_revocation, "permits", lambda jti: True)
     monkeypatch.setattr(auth.token_revocation, "permits", lambda jti: True)
+    monkeypatch.setattr(token_revocation, "permits_user", lambda t, s, i: True)
 
     tok = _mint(secret, {"sub": "alice", "tenant": "alpha", "jti": "j1",
                          "roles": {"alpha": ["users"]},
