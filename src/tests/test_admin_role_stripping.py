@@ -116,23 +116,23 @@ def test_an_administrator_passes_the_share_gate_without_the_group(cfg, monkeypat
     see a tab is an invisible gate that reads as a broken build."""
     from share_service import ldap_roles
     monkeypatch.setattr(ldap_roles, "resolve_raw_roles",
-                        lambda c, u: ["users", "administrators"])
-    assert ldap_roles.in_share_group(cfg, "an-admin") is True
+                        lambda c, u, t: ["users", "administrators"])
+    assert ldap_roles.in_share_group(cfg, "an-admin", "default") is True
 
 
 def test_an_ordinary_user_still_needs_the_group(cfg, monkeypatch):
     """Guard on the guard: admitting admins must not open the gate generally."""
     from share_service import ldap_roles
     monkeypatch.setattr(ldap_roles, "resolve_raw_roles",
-                        lambda c, u: ["users", "engineering"])
-    assert ldap_roles.in_share_group(cfg, "someone") is False
+                        lambda c, u, t: ["users", "engineering"])
+    assert ldap_roles.in_share_group(cfg, "someone", "default") is False
 
 
 def test_the_group_still_admits_a_non_admin(cfg, monkeypatch):
     from share_service import ldap_roles
     monkeypatch.setattr(ldap_roles, "resolve_raw_roles",
-                        lambda c, u: ["users", "share_external"])
-    assert ldap_roles.in_share_group(cfg, "someone") is True
+                        lambda c, u, t: ["users", "share_external"])
+    assert ldap_roles.in_share_group(cfg, "someone", "default") is True
 
 
 def test_admitting_admins_to_the_gate_does_not_leak_admin_roles_downstream(cfg, monkeypatch):
@@ -145,10 +145,10 @@ def test_admitting_admins_to_the_gate_does_not_leak_admin_roles_downstream(cfg, 
     """
     from share_service import ldap_roles
     monkeypatch.setattr(ldap_roles, "resolve_raw_roles",
-                        lambda c, u: ["users", "administrators", "tenant_admin",
+                        lambda c, u, t: ["users", "administrators", "tenant_admin",
                                       "engineering"])
-    assert ldap_roles.in_share_group(cfg, "an-admin") is True
-    delegated = ldap_roles.resolve_share_roles(cfg, "an-admin")
+    assert ldap_roles.in_share_group(cfg, "an-admin", "default") is True
+    delegated = ldap_roles.resolve_share_roles(cfg, "an-admin", "default")
     assert "administrators" not in delegated
     assert "tenant_admin" not in delegated
     assert "system_admin" not in delegated
@@ -201,8 +201,8 @@ def directory(monkeypatch):
 def test_a_reserved_tenant_group_never_reaches_a_delegated_call(cfg, directory, forged):
     from share_service import ldap_roles
     directory.extend(["users", forged])
-    assert ldap_roles.resolve_raw_roles(cfg, "alice") == ["users"]
-    assert ldap_roles.resolve_share_roles(cfg, "alice") == ["users"]
+    assert ldap_roles.resolve_raw_roles(cfg, "alice", "default") == ["users"]
+    assert ldap_roles.resolve_share_roles(cfg, "alice", "default") == ["users"]
 
 
 def test_reserved_names_are_stripped_whatever_share_admin_roles_says(directory, monkeypatch):
@@ -212,7 +212,7 @@ def test_reserved_names_are_stripped_whatever_share_admin_roles_says(directory, 
     custom = Config()
     assert strip_admin_roles(custom, ["users", "System_Owner", "erasure_admin"]) == ["users"]
     directory.extend(["users", "system_admin"])
-    assert ldap_roles.resolve_share_roles(custom, "alice") == ["users"]
+    assert ldap_roles.resolve_share_roles(custom, "alice", "default") == ["users"]
 
 
 def test_a_tenant_group_named_system_admin_does_not_pass_the_share_gate(cfg, directory):
@@ -220,11 +220,11 @@ def test_a_tenant_group_named_system_admin_does_not_pass_the_share_gate(cfg, dir
     group used to count as one."""
     from share_service import ldap_roles
     directory.extend(["users", "System_Admin"])
-    assert ldap_roles.in_share_group(cfg, "alice") is False
+    assert ldap_roles.in_share_group(cfg, "alice", "default") is False
 
 
 def test_a_real_administrator_still_passes_the_share_gate(cfg, directory):
     from share_service import ldap_roles
     directory.extend(["users", "administrators"])
-    assert ldap_roles.in_share_group(cfg, "alice") is True
-    assert ldap_roles.resolve_share_roles(cfg, "alice") == ["users"]
+    assert ldap_roles.in_share_group(cfg, "alice", "default") is True
+    assert ldap_roles.resolve_share_roles(cfg, "alice", "default") == ["users"]

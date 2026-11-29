@@ -106,7 +106,7 @@ def real_folder(cfg) -> str:
     and the tests act with the ordinary (admin-stripped) roles.
     """
     from share_service import core_client, ldap_roles
-    roles = ldap_roles.resolve_share_roles(cfg, ADMIN)
+    roles = ldap_roles.resolve_share_roles(cfg, ADMIN, TENANT)
     with core_client.for_creator(cfg, created_by=ADMIN, roles=list(roles) + ["tenant_admin"],
                                  tenant=TENANT) as core:
         made = core.client.mkdir("", f"console-{uuid.uuid4().hex[:8]}")
@@ -116,7 +116,7 @@ def real_folder(cfg) -> str:
 def _real_file(cfg, folder_uid: str) -> str:
     """A file that genuinely exists in the core, so the ACL check can pass."""
     from share_service import core_client, ldap_roles
-    roles = ldap_roles.resolve_share_roles(cfg, ADMIN)
+    roles = ldap_roles.resolve_share_roles(cfg, ADMIN, TENANT)
     with core_client.for_creator(cfg, created_by=ADMIN, roles=roles,
                                  tenant=TENANT) as core:
         f = core.client.touch(folder_uid, f"drop-{uuid.uuid4().hex[:8]}.bin")
@@ -583,7 +583,7 @@ def test_provenance_survives_a_move(client, admin, cfg, conn, real_folder):
     _record_drop(conn, cfg, link=box, email="bob@contractor.example",
                  result_uid=dropped)
 
-    roles = ldap_roles.resolve_share_roles(cfg, ADMIN)
+    roles = ldap_roles.resolve_share_roles(cfg, ADMIN, TENANT)
     with core_client.for_creator(cfg, created_by=ADMIN, roles=roles,
                                  tenant=TENANT) as core:
         elsewhere = core.client.mkdir(real_folder, f"moved-{uuid.uuid4().hex[:6]}")

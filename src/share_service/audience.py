@@ -180,7 +180,7 @@ def project(cfg: Config, tenant: str, resource_uid: str, *,
     nothing — a failed write is recorded and retried on the next pass."""
     # Resolved at call time, not bound as defaults at import.
     core_factory = core_factory or for_creator
-    roles_for = roles_for or (lambda user: ldap_roles.resolve_share_roles(cfg, user))
+    roles_for = roles_for or (lambda user: ldap_roles.resolve_share_roles(cfg, user, tenant))
     report = {"resource_uid": resource_uid, "written": [], "removed": [], "unchanged": [],
               "error": None}
     conn = db.connect_for_tenant(cfg, tenant, provision=True)

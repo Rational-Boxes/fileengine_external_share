@@ -41,6 +41,14 @@ Two things make this different from every other service's LDAP helper:
    ``SHARE_ADMIN_ROLES`` says (``tenant_access.is_reserved_role_name``,
    PLAN_security_and_function_gaps.md S1/S12).
 
+4. **Roles are the groups held IN THE LINK'S TENANT** — the search is scoped
+   to ``ou=<tenant>,<tenant_base>`` (``tenant_access.tenant_role_base``), never
+   the whole tenant base. The union across tenants let a link in tenant B
+   redeem with roles the creator held only in A (core ACLs match role NAMES,
+   and names repeat across tenants), and ``share_external`` in A pass the
+   creation gate in B. Holding no group in the tenant means **not a member**
+   (:class:`NotAMember`): the gate refuses and a redemption denies.
+
 LDAP being unreachable **denies**; it never degrades to "no roles". An empty
 role list is a legitimate answer that silently strips access inside a gated
 section, so it must stay distinguishable from a failure.
@@ -54,7 +62,7 @@ from ldap3 import ALL, SUBTREE, Connection, Server
 from ldap3.core.exceptions import LDAPException
 
 from .config import Config
-from .tenant_access import is_reserved_role_name, strip_reserved_roles
+from .tenant_access import is_reserved_role_name, strip_reserved_roles, tenant_role_base
 
 log = logging.getLogger("share_service.ldap_roles")
 
@@ -67,13 +75,21 @@ class UnknownUser(LookupError):
     """No such user in the directory — a creator who no longer exists."""
 
 
+class NotAMember(UnknownUser):
+    """The user holds no group in this tenant, so is not a member of it.
+
+    A subclass of :class:`UnknownUser` so every caller that already denies on an
+    unknown creator denies on this too: for the tenant in question, a creator
+    who is not a member is as good as one who does not exist."""
+
+
 def _targets(cfg: Config) -> list[str]:
     if cfg.ldap_replica_enabled:
         return [cfg.ldap_uri, cfg.ldap_uri_replica]
     return [cfg.ldap_uri]
 
 
-def _resolve_against(uri: str, cfg: Config, username: str) -> List[str]:
+def _resolve_against(uri: str, cfg: Config, username: str, tenant: str) -> List[str]:
     server = Server(uri, get_info=ALL)
     try:
         svc = Connection(server, cfg.ldap_bind_dn, cfg.ldap_bind_password, auto_bind=True)
@@ -85,16 +101,23 @@ def _resolve_against(uri: str, cfg: Config, username: str) -> List[str]:
         # identity (FILEENGINE_*_USER all come from fileengine_ldap_admin_email),
         # so a uid-only filter matches nothing and the caller sees a flat 401
         # indistinguishable from a wrong password.
-        svc.search(cfg.ldap_user_base, f"(|(uid={username})(mail={username}))",
-                   search_scope=SUBTREE, attributes=["cn"])
+        try:
+            svc.search(cfg.ldap_user_base, f"(|(uid={username})(mail={username}))",
+                       search_scope=SUBTREE, attributes=["cn"])
+        except LDAPException as e:
+            raise LdapUnavailable(f"{uri}: {e}") from e
         if not svc.entries:
             raise UnknownUser(username)
         user_dn = svc.entries[0].entry_dn
 
         roles: List[str] = []
-        svc.search(cfg.ldap_tenant_base,
-                   f"(&(objectClass=groupOfNames)(member={user_dn}))",
-                   search_scope=SUBTREE, attributes=["cn"])
+        # THIS tenant's groups only — never the union across tenants.
+        try:
+            svc.search(tenant_role_base(cfg, tenant),
+                       f"(&(objectClass=groupOfNames)(member={user_dn}))",
+                       search_scope=SUBTREE, attributes=["cn"])
+        except LDAPException as e:
+            raise LdapUnavailable(f"{uri}: {e}") from e
         for entry in svc.entries:
             cn = str(entry.cn)
             if cn and cn not in roles and not is_reserved_role_name(cn):
@@ -107,18 +130,21 @@ def _resolve_against(uri: str, cfg: Config, username: str) -> List[str]:
             pass
 
 
-def resolve_raw_roles(cfg: Config, username: str) -> List[str]:
-    """Every group the user belongs to, verbatim — including the admin groups,
-    but never a reserved name (those confer nothing from a tenant's directory).
+def resolve_raw_roles(cfg: Config, username: str, tenant: str) -> List[str]:
+    """Every group the user holds IN ``tenant``, verbatim — including the admin
+    groups, but never a reserved name (those confer nothing from a tenant's
+    directory). No admin role is derived. **Empty means not a member.**
 
     Used for the *creation gate* (spec §8.1), which asks whether the caller is in
     the `share_external` group. Never pass this to a delegated call; use
     :func:`resolve_share_roles`.
     """
+    if not tenant:
+        return []
     last: Exception | None = None
     for uri in _targets(cfg):
         try:
-            return _resolve_against(uri, cfg, username)
+            return _resolve_against(uri, cfg, username, tenant)
         except LdapUnavailable as e:
             last = e
             continue
@@ -132,21 +158,26 @@ def strip_admin_roles(cfg: Config, roles: List[str]) -> List[str]:
     return [r for r in strip_reserved_roles(roles) if r.lower() not in banned]
 
 
-def resolve_share_roles(cfg: Config, username: str) -> List[str]:
-    """The roles a delegated call may carry for ``username``.
+def resolve_share_roles(cfg: Config, username: str, tenant: str) -> List[str]:
+    """The roles a delegated call in ``tenant`` may carry for ``username``.
 
     Live from LDAP (never snapshotted, so removing a departed employee from a
     group kills their links on the next redemption) and admin-stripped.
 
-    Raises :class:`LdapUnavailable` or :class:`UnknownUser` — both of which the
-    caller must treat as a denial, never as "no roles".
+    Raises :class:`LdapUnavailable`, :class:`UnknownUser` or :class:`NotAMember`
+    (no group in ``tenant``) — all of which the caller must treat as a denial,
+    never as "no roles". Membership is decided BEFORE the admin strip, so an
+    administrator-only member is a member whose links carry no roles.
     """
-    roles = strip_admin_roles(cfg, resolve_raw_roles(cfg, username))
+    raw = resolve_raw_roles(cfg, username, tenant)
+    if not raw:
+        raise NotAMember(f"{username} holds no group in tenant {tenant!r}")
+    roles = strip_admin_roles(cfg, raw)
     log.debug("resolved %d share roles for %s", len(roles), username)
     return roles
 
 
-def in_share_group(cfg: Config, username: str) -> bool:
+def in_share_group(cfg: Config, username: str, tenant: str) -> bool:
     """The per-user half of the creation gate (spec §8.1): membership of the
     `share_external` group. Asked of the *caller*, who is present and
     authenticated — not of an absent creator.
@@ -166,14 +197,17 @@ def in_share_group(cfg: Config, username: str) -> bool:
     can reach a resource *only* through the admin bypass will have the link
     refused at creation by the pre-flight, because the stripped identity cannot
     read it. That is the design working, not a bug — see `creator_message`.
+
+    Asked of ``tenant`` only: ``share_external`` (or administrators) in another
+    tenant admits nothing here, and no group here at all is a refusal.
     """
-    roles = {r.lower() for r in resolve_raw_roles(cfg, username)}
+    roles = {r.lower() for r in resolve_raw_roles(cfg, username, tenant)}
     if roles & {r.lower() for r in cfg.admin_roles}:
         return True
     return cfg.ldap_group.lower() in roles
 
 
-def in_open_group(cfg: Config, username: str) -> bool:
+def in_open_group(cfg: Config, username: str, tenant: str) -> bool:
     """May this caller mint an OPEN media link (MEDIA_SHARE.md §5 rule 5)?
 
     Membership of ``share.open_ldap_group`` and nothing else. Unlike
@@ -181,7 +215,7 @@ def in_open_group(cfg: Config, username: str) -> bool:
     link is the one share that reaches people nobody named, and §5 makes it a
     separate authority precisely so a tenant can grant sharing without granting
     publication. An administrator who should have it adds themselves to the
-    group, which leaves a record that someone decided so.
+    group, which leaves a record that someone decided so. In ``tenant`` only.
     """
-    roles = {r.lower() for r in resolve_raw_roles(cfg, username)}
+    roles = {r.lower() for r in resolve_raw_roles(cfg, username, tenant)}
     return cfg.open_ldap_group.lower() in roles

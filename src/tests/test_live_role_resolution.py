@@ -47,14 +47,14 @@ def cfg() -> Config:
 def test_fixture_user_really_is_an_admin(cfg):
     """Guards the guard: if the fixture stops being an administrator, the
     stripping test below would pass for the wrong reason."""
-    raw = {r.lower() for r in lr.resolve_raw_roles(cfg, USER)}
+    raw = {r.lower() for r in lr.resolve_raw_roles(cfg, USER, "default")}
     assert "administrators" in raw, (
         "dev fixture no longer has an admin user — the stripping test below "
         "would then prove nothing")
 
 
 def test_no_admin_role_survives_into_a_delegated_call(cfg):
-    roles = lr.resolve_share_roles(cfg, USER)
+    roles = lr.resolve_share_roles(cfg, USER, "default")
     leaked = ADMIN_ROLES & {r.lower() for r in roles}
     assert not leaked, f"admin roles reached a delegated call: {leaked}"
 
@@ -62,19 +62,19 @@ def test_no_admin_role_survives_into_a_delegated_call(cfg):
 def test_ordinary_roles_do_survive(cfg):
     """Stripping must not be over-broad: a link inside a gated section depends
     on the creator's ordinary roles reaching the core (spec §6.3, R5)."""
-    roles = {r.lower() for r in lr.resolve_share_roles(cfg, USER)}
+    roles = {r.lower() for r in lr.resolve_share_roles(cfg, USER, "default")}
     assert "users" in roles
     assert "share_external" in roles
 
 
 def test_share_group_membership_is_visible(cfg):
     """The per-user half of the creation gate (spec §8.1)."""
-    assert lr.in_share_group(cfg, USER) is True
+    assert lr.in_share_group(cfg, USER, "default") is True
 
 
 def test_unknown_user_denies(cfg):
     with pytest.raises(lr.UnknownUser):
-        lr.resolve_share_roles(cfg, "definitely-not-a-user@example.invalid")
+        lr.resolve_share_roles(cfg, "definitely-not-a-user@example.invalid", "default")
 
 
 def test_unreachable_ldap_denies_rather_than_returning_no_roles(cfg):
@@ -85,4 +85,12 @@ def test_unreachable_ldap_denies_rather_than_returning_no_roles(cfg):
     broken.ldap_uri = "ldap://127.0.0.1:1"
     broken.ldap_replica_enabled = False
     with pytest.raises(lr.LdapUnavailable):
-        lr.resolve_share_roles(broken, USER)
+        lr.resolve_share_roles(broken, USER, "default")
+
+
+def test_a_tenant_the_user_holds_no_group_in_is_not_a_membership(cfg):
+    """Roles are scoped to the link's tenant; the real directory search under a
+    tenant ou the user is not in returns nothing, and that denies."""
+    with pytest.raises(lr.NotAMember):
+        lr.resolve_share_roles(cfg, USER, "notatenant0000")
+    assert lr.in_share_group(cfg, USER, "notatenant0000") is False

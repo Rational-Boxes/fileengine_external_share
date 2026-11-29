@@ -418,7 +418,7 @@ def create_link(resource_uid: str, body: CreateLinkRequest, request: Request,
 
     # --- gate 1 (per-user): the share_external LDAP group (spec §8.1) ------
     try:
-        if not in_share_group(cfg, caller.user):
+        if not in_share_group(cfg, caller.user, caller.tenant):
             raise HTTPException(status.HTTP_403_FORBIDDEN,
                                 "you are not permitted to create outside share links")
     except UnknownUser:
@@ -437,7 +437,7 @@ def create_link(resource_uid: str, body: CreateLinkRequest, request: Request,
                                 {"error": "confirm_public_required",
                                  "message": f"confirm that {OPEN_LINK_WARNING}"})
         try:
-            if not in_open_group(cfg, caller.user):
+            if not in_open_group(cfg, caller.user, caller.tenant):
                 raise HTTPException(status.HTTP_403_FORBIDDEN,
                                     f"publishing an open link needs membership of "
                                     f"{cfg.open_ldap_group!r}")

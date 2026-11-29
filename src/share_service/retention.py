@@ -150,7 +150,7 @@ def _drop_media_sidecar(config: Config, tenant: str, conn, link_uid: str,
     from . import audience, ldap_roles
     from .core_client import for_creator
     link = links_mod.get(conn, link_uid)
-    roles = ldap_roles.resolve_share_roles(config, link.created_by)
+    roles = ldap_roles.resolve_share_roles(config, link.created_by, tenant)
     name = audience.per_link_name(link_uid)
     with for_creator(config, created_by=link.created_by, roles=roles, tenant=tenant) as core:
         for e in core.client.dir(resource_uid) or []:

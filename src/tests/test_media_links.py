@@ -141,8 +141,8 @@ def world(cfg, monkeypatch):
     monkeypatch.setattr(api, "get_emitter", lambda c: em)
     w = types.SimpleNamespace(em=em, open_group=True, share_group=True,
                               state=_state(), published=[], refuse=None, core=_Core())
-    monkeypatch.setattr(api, "in_share_group", lambda c, u: w.share_group)
-    monkeypatch.setattr(api, "in_open_group", lambda c, u: w.open_group)
+    monkeypatch.setattr(api, "in_share_group", lambda c, u, t: w.share_group)
+    monkeypatch.setattr(api, "in_open_group", lambda c, u, t: w.open_group)
     monkeypatch.setattr(api.preflight, "check",
                         lambda *a, **k: preflight.PreflightResult(True, roles=["users"]))
     monkeypatch.setattr(api.core_client, "for_creator", lambda *a, **k: w.core)
