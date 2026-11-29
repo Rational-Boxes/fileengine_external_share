@@ -72,7 +72,10 @@ def check(config: Config, *, created_by: str, tenant: str, resource_uid: str,
     two must not be confusable.
     """
     try:
-        roles = ldap_roles.resolve_share_roles(config, created_by)
+        roles = ldap_roles.resolve_share_roles(config, created_by, tenant)
+    except ldap_roles.NotAMember:
+        return PreflightResult(False, REASON_UNKNOWN_CREATOR,
+                               detail=f"{created_by} holds no group in tenant {tenant}")
     except ldap_roles.UnknownUser:
         return PreflightResult(False, REASON_UNKNOWN_CREATOR,
                                detail=f"{created_by} is not in the directory")
@@ -131,7 +134,11 @@ def check_many(config: Config, *, created_by: str, tenant: str,
     if not targets:
         return {}
     try:
-        roles = ldap_roles.resolve_share_roles(config, created_by)
+        roles = ldap_roles.resolve_share_roles(config, created_by, tenant)
+    except ldap_roles.NotAMember:
+        r = PreflightResult(False, REASON_UNKNOWN_CREATOR,
+                            detail=f"{created_by} holds no group in tenant {tenant}")
+        return {k: r for k, _uid, _v in targets}
     except ldap_roles.UnknownUser:
         r = PreflightResult(False, REASON_UNKNOWN_CREATOR,
                             detail=f"{created_by} is not in the directory")

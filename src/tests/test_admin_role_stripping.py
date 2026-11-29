@@ -21,10 +21,11 @@ delegated call the resulting link redeems against the bypass instead of against
 real ACLs — an unauthenticated URL with admin reach. Since sharing moved out of
 the core (spec §13-R13) nothing behind this filter would catch it.
 
-Note the sibling helper these tests exist to guard against: folder_actions'
-``ldap_auth.py`` *appends* ``system_admin`` when the user is in
-``administrators``. Copying that file without noticing is the specific mistake
-this module is here to fail on.
+Note the sibling helper these tests exist to guard against: the ordinary
+doors' ``tenant_access.roles_in_tenant`` *derives* an admin role when the user
+is in ``administrators`` (``system_admin`` until S12, ``tenant_admin`` now).
+Copying that helper without noticing is the specific mistake this module is
+here to fail on.
 """
 from __future__ import annotations
 
@@ -68,9 +69,9 @@ def test_admin_role_set_is_configurable(cfg, monkeypatch):
 
 
 def test_never_derives_system_admin_from_administrators(cfg):
-    """The exact inversion of folder_actions/ldap_auth.py:121-122.
+    """The exact inversion of the ordinary doors' administrators mapping.
 
-    That helper adds ``system_admin`` when it sees ``administrators``; here the
+    That helper adds an admin role when it sees ``administrators``; here the
     presence of ``administrators`` must *remove* both, never add anything.
     """
     out = strip_admin_roles(cfg, ["administrators", "users"])
@@ -115,23 +116,23 @@ def test_an_administrator_passes_the_share_gate_without_the_group(cfg, monkeypat
     see a tab is an invisible gate that reads as a broken build."""
     from share_service import ldap_roles
     monkeypatch.setattr(ldap_roles, "resolve_raw_roles",
-                        lambda c, u: ["users", "administrators"])
-    assert ldap_roles.in_share_group(cfg, "an-admin") is True
+                        lambda c, u, t: ["users", "administrators"])
+    assert ldap_roles.in_share_group(cfg, "an-admin", "default") is True
 
 
 def test_an_ordinary_user_still_needs_the_group(cfg, monkeypatch):
     """Guard on the guard: admitting admins must not open the gate generally."""
     from share_service import ldap_roles
     monkeypatch.setattr(ldap_roles, "resolve_raw_roles",
-                        lambda c, u: ["users", "engineering"])
-    assert ldap_roles.in_share_group(cfg, "someone") is False
+                        lambda c, u, t: ["users", "engineering"])
+    assert ldap_roles.in_share_group(cfg, "someone", "default") is False
 
 
 def test_the_group_still_admits_a_non_admin(cfg, monkeypatch):
     from share_service import ldap_roles
     monkeypatch.setattr(ldap_roles, "resolve_raw_roles",
-                        lambda c, u: ["users", "share_external"])
-    assert ldap_roles.in_share_group(cfg, "someone") is True
+                        lambda c, u, t: ["users", "share_external"])
+    assert ldap_roles.in_share_group(cfg, "someone", "default") is True
 
 
 def test_admitting_admins_to_the_gate_does_not_leak_admin_roles_downstream(cfg, monkeypatch):
@@ -144,11 +145,86 @@ def test_admitting_admins_to_the_gate_does_not_leak_admin_roles_downstream(cfg, 
     """
     from share_service import ldap_roles
     monkeypatch.setattr(ldap_roles, "resolve_raw_roles",
-                        lambda c, u: ["users", "administrators", "tenant_admin",
+                        lambda c, u, t: ["users", "administrators", "tenant_admin",
                                       "engineering"])
-    assert ldap_roles.in_share_group(cfg, "an-admin") is True
-    delegated = ldap_roles.resolve_share_roles(cfg, "an-admin")
+    assert ldap_roles.in_share_group(cfg, "an-admin", "default") is True
+    delegated = ldap_roles.resolve_share_roles(cfg, "an-admin", "default")
     assert "administrators" not in delegated
     assert "tenant_admin" not in delegated
     assert "system_admin" not in delegated
     assert "engineering" in delegated, "ordinary roles must survive"
+
+
+# --- reserved names from a TENANT's directory (S1 / S12) ------------------
+#
+# A tenant administrator can create and join any group under their own tenant
+# ou. Names only the deployment or the core may confer (system_*, tenant_admin,
+# erasure_admin, accountability_reader) must confer nothing coming from there:
+# not on a delegated call, and not at the creation gate.
+
+class _Entry:
+    def __init__(self, dn, cn):
+        self.entry_dn = dn
+        self.cn = cn
+
+
+class _Conn:
+    def __init__(self, groups):
+        self.groups = groups
+        self.entries = []
+
+    def search(self, base, filt, **kw):
+        if base == _USER_BASE:
+            self.entries = [_Entry("uid=alice,ou=users,dc=x", "alice")]
+        else:
+            self.entries = [_Entry(f"cn={g}", g) for g in self.groups]
+        return True
+
+    def unbind(self):
+        pass
+
+
+_USER_BASE = Config().ldap_user_base
+
+
+@pytest.fixture
+def directory(monkeypatch):
+    from share_service import ldap_roles
+    held: list = []
+    monkeypatch.setattr(ldap_roles, "Server", lambda *a, **k: object())
+    monkeypatch.setattr(ldap_roles, "Connection", lambda *a, **k: _Conn(held))
+    return held
+
+
+@pytest.mark.parametrize("forged", ["system_admin", "System_Owner", " system_admin ",
+                                    "tenant_admin", "erasure_admin", "accountability_reader"])
+def test_a_reserved_tenant_group_never_reaches_a_delegated_call(cfg, directory, forged):
+    from share_service import ldap_roles
+    directory.extend(["users", forged])
+    assert ldap_roles.resolve_raw_roles(cfg, "alice", "default") == ["users"]
+    assert ldap_roles.resolve_share_roles(cfg, "alice", "default") == ["users"]
+
+
+def test_reserved_names_are_stripped_whatever_share_admin_roles_says(directory, monkeypatch):
+    """SHARE_ADMIN_ROLES is configurable; the reserved-name rule is not."""
+    from share_service import ldap_roles
+    monkeypatch.setenv("SHARE_ADMIN_ROLES", "root")
+    custom = Config()
+    assert strip_admin_roles(custom, ["users", "System_Owner", "erasure_admin"]) == ["users"]
+    directory.extend(["users", "system_admin"])
+    assert ldap_roles.resolve_share_roles(custom, "alice", "default") == ["users"]
+
+
+def test_a_tenant_group_named_system_admin_does_not_pass_the_share_gate(cfg, directory):
+    """in_share_group admits administrators by role; a self-made `system_admin`
+    group used to count as one."""
+    from share_service import ldap_roles
+    directory.extend(["users", "System_Admin"])
+    assert ldap_roles.in_share_group(cfg, "alice", "default") is False
+
+
+def test_a_real_administrator_still_passes_the_share_gate(cfg, directory):
+    from share_service import ldap_roles
+    directory.extend(["users", "administrators"])
+    assert ldap_roles.in_share_group(cfg, "alice", "default") is True
+    assert ldap_roles.resolve_share_roles(cfg, "alice", "default") == ["users"]

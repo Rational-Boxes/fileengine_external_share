@@ -112,7 +112,7 @@ def root_dir(cfg) -> str:
     it, and every test still acts with the ordinary (admin-stripped) roles.
     """
     from share_service import core_client, ldap_roles
-    roles = ldap_roles.resolve_share_roles(cfg, USER)
+    roles = ldap_roles.resolve_share_roles(cfg, USER, TENANT)
     with core_client.for_creator(cfg, created_by=USER, roles=list(roles) + ["tenant_admin"],
                                  tenant=TENANT) as core:
         made = core.client.mkdir("", f"links-{uuid.uuid4().hex[:8]}")
@@ -245,7 +245,7 @@ def test_a_link_with_no_expiry_can_be_redeemed(cfg, client, auth, root_dir):
     from share_service import sessions, ldap_roles
     conn = db.connect_for_tenant(cfg, TENANT, provision=True)
     try:
-        roles = ldap_roles.resolve_share_roles(cfg, USER)
+        roles = ldap_roles.resolve_share_roles(cfg, USER, TENANT)
         s = sessions.open_session(conn, cfg, link_uid=link_uid,
                                   verified_email=RECIPIENT_A, tenant=TENANT,
                                   roles=roles)
@@ -379,7 +379,7 @@ def test_redemption_ledger_is_readable_by_the_creator(cfg, client, auth, root_di
     from share_service import sessions, ldap_roles
     conn = db.connect_for_tenant(cfg, TENANT, provision=True)
     try:
-        roles = ldap_roles.resolve_share_roles(cfg, USER)
+        roles = ldap_roles.resolve_share_roles(cfg, USER, TENANT)
         s = sessions.open_session(conn, cfg, link_uid=link_uid,
                                   verified_email=RECIPIENT_A, tenant=TENANT,
                                   roles=roles, source_addr="203.0.113.9")
@@ -416,7 +416,7 @@ def test_a_file_link_records_the_file_size_at_creation(cfg, client, auth, root_d
     """
     from share_service import core_client, ldap_roles
     payload = b"x" * 4096
-    roles = ldap_roles.resolve_share_roles(cfg, USER)
+    roles = ldap_roles.resolve_share_roles(cfg, USER, TENANT)
     with core_client.for_creator(cfg, created_by=USER, roles=roles,
                                  tenant=TENANT) as core:
         f = core.client.touch(root_dir, f"size-{uuid.uuid4().hex[:8]}.bin")

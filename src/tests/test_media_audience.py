@@ -102,7 +102,7 @@ class Files:
 def side(w, monkeypatch):
     f = Files(w.source)
     monkeypatch.setattr(audience, "for_creator", f.factory)
-    monkeypatch.setattr(audience.ldap_roles, "resolve_share_roles", lambda c, u: ["users"])
+    monkeypatch.setattr(audience.ldap_roles, "resolve_share_roles", lambda c, u, t: ["users"])
     monkeypatch.setattr(audience, "get_emitter", lambda c: w.em)
     return f
 

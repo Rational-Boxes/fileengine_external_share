@@ -264,10 +264,12 @@ def _require_admin(cfg: Config, caller: Caller) -> None:
 # Every data-destruction operation on the platform is gated to the tenant's
 # erasure_admins group (the core enforces the same for ERASE and CULL_VERSIONS).
 # The group name arrives verbatim and the bridge adds the core role beside it, so
-# either spelling counts. system_admin is the deployment's break-glass identity
-# and passes here as it does in the core. Not configurable, deliberately: a
-# widened list would be a quiet way to hand out destruction.
-ERASURE_ROLES = ("erasure_admins", "erasure_admin", "system_admin")
+# either spelling counts. system_admin is NOT one: no user credential may carry
+# it (tenant_access strips it), and when it was listed here a tenant admin who
+# created a `system_admin` group in their own tenant could erase without
+# erasure_admins (PLAN_security_and_function_gaps.md S1). Not configurable,
+# deliberately: a widened list would be a quiet way to hand out destruction.
+ERASURE_ROLES = ("erasure_admins", "erasure_admin")
 
 
 def is_erasure_admin(caller: Caller) -> bool:
@@ -416,7 +418,7 @@ def create_link(resource_uid: str, body: CreateLinkRequest, request: Request,
 
     # --- gate 1 (per-user): the share_external LDAP group (spec §8.1) ------
     try:
-        if not in_share_group(cfg, caller.user):
+        if not in_share_group(cfg, caller.user, caller.tenant):
             raise HTTPException(status.HTTP_403_FORBIDDEN,
                                 "you are not permitted to create outside share links")
     except UnknownUser:
@@ -435,7 +437,7 @@ def create_link(resource_uid: str, body: CreateLinkRequest, request: Request,
                                 {"error": "confirm_public_required",
                                  "message": f"confirm that {OPEN_LINK_WARNING}"})
         try:
-            if not in_open_group(cfg, caller.user):
+            if not in_open_group(cfg, caller.user, caller.tenant):
                 raise HTTPException(status.HTTP_403_FORBIDDEN,
                                     f"publishing an open link needs membership of "
                                     f"{cfg.open_ldap_group!r}")

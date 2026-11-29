@@ -316,15 +316,16 @@ def _secret_hash(conn, link_uid: str) -> bytes:
     return bytes(row[0]) if row else b""
 
 
-def _live_creator_roles(cfg: Config, link) -> list:
-    """The creator's current, admin-stripped roles — or a denial.
+def _live_creator_roles(cfg: Config, link, tenant: str) -> list:
+    """The creator's current, admin-stripped roles IN THE LINK'S TENANT — or a
+    denial (including when the creator no longer holds any group there).
 
     LDAP unreachable denies rather than proceeding with an empty list: empty is
     a legitimate answer that silently strips access inside a gated section, so
     the two must not be confusable (spec §6.3).
     """
     try:
-        return resolve_share_roles(cfg, link.created_by)
+        return resolve_share_roles(cfg, link.created_by, tenant)
     except (LdapUnavailable, UnknownUser):
         raise _deny()
 
@@ -549,7 +550,7 @@ def open_session(link_uid: str, body: SessionIn, request: Request,
             raise _deny()
 
         # The authority re-check, as the creator, before any budget moves.
-        roles = _live_creator_roles(cfg, link)
+        roles = _live_creator_roles(cfg, link, tenant)
         permission = WRITE if link.kind == KIND_UPLOAD else READ
         result = preflight.check(cfg, created_by=link.created_by, tenant=tenant,
                                  resource_uid=link.resource_uid,
@@ -726,7 +727,7 @@ async def drop_file(link_uid: str, request: Request, k: Optional[str] = None,
                                     {"error": "empty_file"})
             spool.seek(0)
 
-            roles = _live_creator_roles(cfg, link)
+            roles = _live_creator_roles(cfg, link, tenant)
             provenance = {
                 "share.link_uid": link_uid,
                 "share.redemption_uid": session["redemption_uid"],
@@ -823,7 +824,7 @@ def content(link_uid: str, request: Request, k: Optional[str] = None,
         if link.kind == KIND_UPLOAD:
             raise _deny()
 
-        roles = _live_creator_roles(cfg, link)
+        roles = _live_creator_roles(cfg, link, tenant)
         core_ctx = for_creator(cfg, created_by=link.created_by, roles=roles,
                                tenant=tenant, source_addr=client_addr(request),
                                redemption_uid=session["redemption_uid"])

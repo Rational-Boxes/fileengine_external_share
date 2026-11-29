@@ -37,8 +37,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, List, Optional, Tuple
 
 from .config import Config
-from .schema import (ACCESS_VERIFIED, KIND_FILE_DOWNLOAD, KIND_FOLDER_DOWNLOAD,
-                     KIND_MEDIA, KIND_UPLOAD)
+from .schema import (ACCESS_CLAIMED, ACCESS_OPEN, ACCESS_VERIFIED, KIND_FILE_DOWNLOAD,
+                     KIND_FOLDER_DOWNLOAD, KIND_MEDIA, KIND_UPLOAD)
 
 log = logging.getLogger("share_service.links")
 
@@ -419,6 +419,16 @@ _STATUS_SQL = {
 }
 STATUSES = tuple(_STATUS_SQL)
 
+# Exposure tier for the console's risk order (S10): 0 = media open to anyone with
+# the link, 1 = media open to anyone who claims an email, 2 = everything else.
+# access_mode is only ever non-'verified' on a media link (schema constraint
+# share_links_access_mode_media_only); the kind test keeps that explicit.
+_EXPOSURE_TIER_SQL = (
+    f"CASE WHEN l.kind = {KIND_MEDIA} AND l.access_mode = '{ACCESS_OPEN}' THEN 0 "
+    f"WHEN l.kind = {KIND_MEDIA} AND l.access_mode = '{ACCESS_CLAIMED}' THEN 1 "
+    "ELSE 2 END"
+)
+
 
 def list_for_tenant(conn, *, live_only: bool = True, creator: str = "",
                     recipient: str = "", subtree: str = "", status: str = "",
@@ -429,10 +439,13 @@ def list_for_tenant(conn, *, live_only: bool = True, creator: str = "",
     aggregates per row — recipient count and last activity — and fetching them
     per link would be an N+1 across a whole tenant.
 
-    Ordered by RISK, not by date: shallowest resource first (a link on a project
-    root is the finding; a link on one leaf file is routine), then by how many
-    outside addresses can use it, then by how much budget is left. A hundred
-    expired links are noise.
+    Ordered by RISK, not by date. EXPOSURE first: media links open to anyone
+    with the link, then claimed ones (anyone with an email address), then the
+    rest. An open link has no recipients at all, so ranked by recipient count
+    it sank to the bottom — the opposite of its reach (S10). Then the shallowest
+    resource (a link on a project root is the finding; a link on one leaf file
+    is routine), then how many outside addresses can use it, then how much
+    budget is left. A hundred expired links are noise.
     """
     where = ["1=1"]
     params: List[Any] = []
@@ -483,7 +496,8 @@ def list_for_tenant(conn, *, live_only: bool = True, creator: str = "",
                  WHERE d.link_uid = l.link_uid)
           FROM share_links l
          WHERE {" AND ".join(where)}
-         ORDER BY COALESCE(l.resource_depth, 9999) ASC,
+         ORDER BY {_EXPOSURE_TIER_SQL} ASC,
+                  COALESCE(l.resource_depth, 9999) ASC,
                   (SELECT count(*) FROM share_link_recipients r2
                     WHERE r2.link_uid = l.link_uid AND r2.removed_at IS NULL) DESC,
                   (CASE WHEN l.max_uses = 0 THEN 2147483647

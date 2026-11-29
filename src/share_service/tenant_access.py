@@ -53,6 +53,44 @@ except Exception:                       # pragma: no cover - exercised by import
 log = logging.getLogger(__name__)
 
 
+# --- reserved role names ------------------------------------------------------
+#
+# Names only the deployment (``ou=system``) or the core itself may confer. A
+# group with one of these names under a TENANT's ou confers NOTHING: a tenant
+# administrator can create and join groups in their own tenant, so honouring
+# such a name would let them make themselves break-glass (``system_admin``
+# bypasses every ACL and the erasure gate in the core) — which is exactly what
+# happened (PLAN_security_and_function_gaps.md S1, verified on dev 2026-11-29).
+#
+# ``tenant_admin`` and ``erasure_admin`` are DERIVED by the doors from the
+# ``administrators`` / ``erasure_admins`` groups; a group literally carrying the
+# derived name is a forgery. ``accountability_reader`` is asserted only by the
+# audit service on its own service identity.
+#
+# Mirrors ``tenant_roles::isReservedDirectoryRole`` in the bridge's
+# include/tenant_role_policy.h. Names compare as LDAP compares a cn
+# (caseIgnoreMatch): case-folded, surrounding whitespace dropped, inner runs of
+# whitespace collapsed.
+RESERVED_ROLE_PREFIX = "system_"
+CORE_ONLY_ROLES = frozenset({"tenant_admin", "erasure_admin", "accountability_reader"})
+
+
+def normalise_role_name(name) -> str:
+    """A role name as LDAP would compare it."""
+    return " ".join(str(name or "").split()).casefold()
+
+
+def is_reserved_role_name(name) -> bool:
+    """Whether ``name`` is one a tenant's directory may never confer."""
+    n = normalise_role_name(name)
+    return bool(n) and (n.startswith(RESERVED_ROLE_PREFIX) or n in CORE_ONLY_ROLES)
+
+
+def strip_reserved_roles(roles) -> list[str]:
+    """``roles`` without the reserved names, order kept."""
+    return [r for r in (roles or []) if not is_reserved_role_name(r)]
+
+
 def tenant_role_base(cfg, tenant: str) -> str:
     """Where this tenant's groups live: ``ou=<tenant>,<tenant_base>``.
 
@@ -85,10 +123,14 @@ def roles_in_tenant(svc, cfg, user_dn: str, tenant: str) -> list[str]:
         return []
     for entry in svc.entries:
         cn = str(entry.cn)
-        if cn and cn not in roles:
+        if cn and cn not in roles and not is_reserved_role_name(cn):
             roles.append(cn)
-    if "administrators" in roles and "system_admin" not in roles:
-        roles.append("system_admin")
+    # A tenant's administrators are TENANT admins in the core, never
+    # break-glass. (This used to append ``system_admin``, which made every
+    # tenant admin signing in to a Python door able to erase without
+    # ``erasure_admins`` — S12.)
+    if "administrators" in roles and "tenant_admin" not in roles:
+        roles.append("tenant_admin")
     return roles
 
 
@@ -138,5 +180,5 @@ def scope_claims_to_tenant(claims: dict, tenant: str) -> Optional[tuple[str, lis
     if isinstance(roles_map, dict):
         if active not in roles_map:
             return None
-        return user, list(roles_map.get(active) or [])
+        return user, strip_reserved_roles(roles_map.get(active) or [])
     return user, []

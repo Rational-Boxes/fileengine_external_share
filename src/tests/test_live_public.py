@@ -56,7 +56,7 @@ def cfg() -> Config:
 
 @pytest.fixture
 def roles(cfg):
-    return ldap_roles.resolve_share_roles(cfg, USER)
+    return ldap_roles.resolve_share_roles(cfg, USER, TENANT)
 
 
 @pytest.fixture
