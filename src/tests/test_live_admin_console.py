@@ -185,7 +185,10 @@ def test_the_tenant_view_never_carries_a_secret(client, admin, cfg, conn):
 
 def test_an_admin_sees_links_created_by_other_people(client, admin, cfg, conn):
     theirs = _mint(cfg, conn, created_by=OTHER)
-    r = client.get("/share/v1/links?all=true", headers=admin)
+    # Scoped to that creator: the tenant-wide list is CAPPED and ranks open and
+    # claimed video links first (S10), and the dev database holds enough of
+    # those that an unscoped page never reaches this one.
+    r = client.get("/share/v1/links", params={"all": "true", "creator": OTHER}, headers=admin)
     rows = {l["link_uid"]: l for l in r.json()["links"]}
     assert theirs.link_uid in rows
     assert rows[theirs.link_uid]["creator"] == OTHER
