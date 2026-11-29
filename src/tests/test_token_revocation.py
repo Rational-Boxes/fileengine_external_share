@@ -166,3 +166,212 @@ def test_from_env_reads_the_enable_flag(monkeypatch, raw, expected):
     # silently disable revocation.
     monkeypatch.setenv("AUTH_REVOCATION_ENABLED", raw)
     assert RevocationChecker.from_env(lookup=FakeDenylist()).enabled is expected
+
+
+# -- the per-user revocation epoch (auth:revoked_user:{tenant}:{subject}) -----
+#
+# Suspension (auto_disable) writes the epoch; every door refuses a bridge JWT
+# acting in that tenant whose iat is at or before it. A live session dies with
+# the suspension instead of running to its exp.
+
+from share_service.token_revocation import NO_EPOCH
+
+
+class FakeEpochs:
+    """Stand-in for the epoch keys: key -> int seconds; absent -> NO_EPOCH."""
+
+    def __init__(self):
+        self.epochs = {}
+        self.reachable = True
+        self.keys_asked = []
+
+    def __call__(self, key):
+        self.keys_asked.append(key)
+        if not self.reachable:
+            return None
+        return self.epochs.get(key, NO_EPOCH)
+
+
+def make_u(fake, **kw):
+    kw.setdefault("cache_ttl", 0)
+    return RevocationChecker(lookup=FakeDenylist(), epoch_lookup=fake, **kw)
+
+
+def test_permits_user_with_no_epoch():
+    fake = FakeEpochs()
+    assert make_u(fake).permits_user("acme", "alice", 1000) is True
+    assert fake.keys_asked == ["auth:revoked_user:acme:alice"]
+
+
+def test_refuses_a_token_issued_before_the_epoch():
+    fake = FakeEpochs()
+    fake.epochs["auth:revoked_user:acme:alice"] = 2000
+    assert make_u(fake).permits_user("acme", "alice", 1999) is False
+
+
+def test_refuses_a_token_issued_in_the_epoch_second():
+    # iat <= epoch: a token minted the same second as the suspension is refused.
+    fake = FakeEpochs()
+    fake.epochs["auth:revoked_user:acme:alice"] = 2000
+    assert make_u(fake).permits_user("acme", "alice", 2000) is False
+
+
+def test_permits_a_token_issued_after_the_epoch():
+    # The undo path: a re-invited user signs in again and gets a fresh iat.
+    fake = FakeEpochs()
+    fake.epochs["auth:revoked_user:acme:alice"] = 2000
+    assert make_u(fake).permits_user("acme", "alice", 2001) is True
+
+
+@pytest.mark.parametrize("iat", [None, "", "not-a-number"])
+def test_a_token_without_a_usable_iat_is_refused_when_the_epoch_exists(iat):
+    fake = FakeEpochs()
+    fake.epochs["auth:revoked_user:acme:alice"] = 2000
+    assert make_u(fake).permits_user("acme", "alice", iat) is False
+
+
+def test_a_token_without_iat_is_permitted_when_no_epoch_exists():
+    fake = FakeEpochs()
+    assert make_u(fake).permits_user("acme", "alice", None) is True
+
+
+def test_numeric_string_iat_is_compared_as_a_number():
+    fake = FakeEpochs()
+    fake.epochs["auth:revoked_user:acme:alice"] = 2000
+    c = make_u(fake)
+    assert c.permits_user("acme", "alice", "1999") is False
+    assert c.permits_user("acme", "alice", "2001") is True
+    assert c.permits_user("acme", "alice", 2000.5) is True
+
+
+def test_the_epoch_is_per_tenant():
+    # Suspended in acme; the same person's session in another tenant is untouched.
+    fake = FakeEpochs()
+    fake.epochs["auth:revoked_user:acme:alice"] = 2000
+    c = make_u(fake)
+    assert c.permits_user("acme", "alice", 1500) is False
+    assert c.permits_user("other", "alice", 1500) is True
+
+
+def test_the_epoch_is_per_subject():
+    fake = FakeEpochs()
+    fake.epochs["auth:revoked_user:acme:alice"] = 2000
+    assert make_u(fake).permits_user("acme", "bob", 1500) is True
+
+
+def test_tenant_and_subject_are_lowercased_and_trimmed():
+    fake = FakeEpochs()
+    fake.epochs["auth:revoked_user:acme:alice@example.com"] = 2000
+    c = make_u(fake)
+    assert c.permits_user(" ACME ", " Alice@Example.COM ", 1500) is False
+    assert fake.keys_asked[-1] == "auth:revoked_user:acme:alice@example.com"
+
+
+def test_permits_user_fails_closed_when_redis_is_unreachable():
+    fake = FakeEpochs()
+    fake.reachable = False
+    assert make_u(fake).permits_user("acme", "alice", 1000) is False
+
+
+def test_permits_user_fail_open_when_asked_to():
+    fake = FakeEpochs()
+    fake.reachable = False
+    assert make_u(fake, fail_open=True).permits_user("acme", "alice", 1000) is True
+
+
+def test_permits_user_disabled_means_disabled():
+    fake = FakeEpochs()
+    fake.epochs["auth:revoked_user:acme:alice"] = 2000
+    c = make_u(fake, enabled=False)
+    assert c.permits_user("acme", "alice", 1) is True
+    assert fake.keys_asked == []
+
+
+def test_permits_user_caches_per_key():
+    fake = FakeEpochs()
+    c = make_u(fake, cache_ttl=60)
+    assert c.permits_user("acme", "alice", 1000) is True
+    assert c.permits_user("ACME", "alice", 1001) is True
+    assert c.permits_user("acme", "bob", 1000) is True
+    assert fake.keys_asked == ["auth:revoked_user:acme:alice",
+                               "auth:revoked_user:acme:bob"]
+
+
+def test_permits_user_cache_expires(monkeypatch):
+    import share_service.token_revocation as tr
+
+    fake = FakeEpochs()
+    c = make_u(fake, cache_ttl=5)
+    now = [1000.0]
+    monkeypatch.setattr(tr.time, "time", lambda: now[0])
+    assert c.permits_user("acme", "alice", 900) is True
+    fake.epochs["auth:revoked_user:acme:alice"] = 950   # suspended meanwhile
+    assert c.permits_user("acme", "alice", 900) is True  # within the window
+    now[0] += 6
+    assert c.permits_user("acme", "alice", 900) is False
+    assert len(fake.keys_asked) == 2
+
+
+def test_permits_user_never_caches_an_unknown():
+    fake = FakeEpochs()
+    c = make_u(fake, cache_ttl=300)
+    fake.reachable = False
+    assert c.permits_user("acme", "alice", 1000) is False
+    fake.reachable = True
+    assert c.permits_user("acme", "alice", 1000) is True
+    assert len(fake.keys_asked) == 2
+
+
+def test_permits_user_and_permits_do_not_share_cache_entries():
+    # A jti that happens to equal an epoch key must not be answered from the
+    # other cache.
+    fake = FakeEpochs()
+    deny = FakeDenylist()
+    c = RevocationChecker(lookup=deny, epoch_lookup=fake, cache_ttl=60)
+    fake.epochs["auth:revoked_user:acme:alice"] = 2000
+    assert c.permits_user("acme", "alice", 1000) is False
+    assert c.permits("auth:revoked_user:acme:alice") is True
+
+
+def test_an_empty_subject_is_permitted_without_a_lookup():
+    # No subject, nothing that could have been suspended; identity resolution
+    # refuses a sub-less bridge session on its own.
+    fake = FakeEpochs()
+    assert make_u(fake).permits_user("acme", "", 1000) is True
+    assert fake.keys_asked == []
+
+
+def test_redis_epoch_values_are_parsed(monkeypatch):
+    import share_service.token_revocation as tr
+
+    class FakeRedisClient:
+        def __init__(self, store):
+            self.store = store
+
+        def get(self, key):
+            return self.store.get(key)
+
+    c = RevocationChecker(cache_ttl=0)
+    c._client = FakeRedisClient({"auth:revoked_user:acme:alice": "2000",
+                                 "auth:revoked_user:acme:bob": "garbage"})
+    monkeypatch.setattr(tr, "redis", object())  # pretend the client library exists
+    assert c._redis_epoch_lookup("auth:revoked_user:acme:alice") == 2000
+    assert c._redis_epoch_lookup("auth:revoked_user:acme:carol") == NO_EPOCH
+    # A key we cannot read as a number still says "revoked": fail closed.
+    assert c.permits_user("acme", "bob", 10**12) is False
+
+
+def test_module_level_permits_user_uses_the_default_checker(monkeypatch):
+    import share_service.token_revocation as tr
+
+    fake = FakeEpochs()
+    fake.epochs["auth:revoked_user:acme:alice"] = 2000
+    tr.reset_default()
+    monkeypatch.setattr(tr, "_default",
+                        RevocationChecker(lookup=FakeDenylist(), epoch_lookup=fake,
+                                          cache_ttl=0))
+    try:
+        assert tr.permits_user("acme", "alice", 1000) is False
+        assert tr.permits_user("acme", "alice", 3000) is True
+    finally:
+        tr.reset_default()

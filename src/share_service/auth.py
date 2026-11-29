@@ -99,6 +99,15 @@ def get_caller(request: Request,
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "token carries no subject",
                             headers={"WWW-Authenticate": "Bearer"})
 
+    # S5 auto_disable: suspending the user in the tenant this request acts in
+    # writes a per-user revocation epoch; a session issued at or before it is
+    # refused rather than honoured until its exp.
+    if not token_revocation.permits_user(x_tenant or claims.get("tenant") or "default",
+                                         str(claims.get("sub") or ""),
+                                         claims.get("iat")):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "session revoked",
+                            headers={"WWW-Authenticate": "Bearer"})
+
     # Membership is not a header. The token attests the tenants the caller
     # belongs to; a tenant absent from that map is one they are not a member of,
     # and asking for it is forbidden rather than unauthenticated. This used to
