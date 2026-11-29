@@ -43,6 +43,9 @@ def _client(roles):
     ["users"],
     ["users", "administrators"],
     ["users", "administrators", "tenant_admin"],
+    # S1/S12: no user credential carries a real system_admin any more, and a
+    # tenant could name its own group that. It is not a destruction role here.
+    ["users", "system_admin"],
 ])
 def test_audience_erase_refused_without_erasure_admins(roles):
     r = _client(roles).post("/share/v1/admin/audience/erase", json={"email": "a@example.com"})
@@ -53,7 +56,6 @@ def test_audience_erase_refused_without_erasure_admins(roles):
 @pytest.mark.parametrize("roles", [
     ["users", "erasure_admins"],
     ["users", "Erasure_Admin"],   # the core role spelling, any case
-    ["system_admin"],
 ])
 def test_erasure_roles_are_recognised(roles):
     assert api.is_erasure_admin(Caller(user="u", tenant="acme", roles=roles))
@@ -62,3 +64,11 @@ def test_erasure_roles_are_recognised(roles):
 def test_admin_role_config_cannot_widen_the_gate(monkeypatch):
     monkeypatch.setenv("SHARE_ADMIN_ROLES", "users")
     assert not api.is_erasure_admin(Caller(user="u", tenant="acme", roles=["users"]))
+
+
+def test_system_admin_is_not_an_erasure_role():
+    """PLAN_security_and_function_gaps.md S1: ERASURE_ROLES used to include
+    system_admin, so a tenant admin who created a `system_admin` group could
+    erase the audience rosters without erasure_admins."""
+    assert "system_admin" not in api.ERASURE_ROLES
+    assert not api.is_erasure_admin(Caller(user="u", tenant="acme", roles=["system_admin"]))

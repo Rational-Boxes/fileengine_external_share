@@ -24,18 +24,22 @@ Two things make this different from every other service's LDAP helper:
    supplies no credentials, so roles come from a service-bind lookup of their
    `groupOfNames` memberships — never from a session.
 
-2. **It strips the admin roles rather than deriving them.** The equivalent
-   helper in folder_actions (`ldap_auth.py:121-122`) does the opposite::
-
-       if "administrators" in roles and "system_admin" not in roles:
-           roles.append("system_admin")
-
-   That is right for an ordinary door and catastrophic here. The core trusts
+2. **It strips the admin roles rather than deriving them.** The ordinary
+   doors' helper (``tenant_access.roles_in_tenant``) DERIVES a role from
+   ``administrators`` — ``tenant_admin`` since S12; it used to be
+   ``system_admin``. Deriving any admin role is right for an ordinary door and
+   catastrophic here. The core trusts
    the roles it is handed and `system_admin` bypasses every ACL check
    (`acl_manager.cpp:214-220`), so a link minted by an administrator would
    redeem against the bypass instead of against real ACLs — an unauthenticated
    URL with admin reach. Since R13 moved this out of the core there is no
    second line of defence behind this filter.
+
+3. **Reserved names confer nothing.** A tenant administrator can create and
+   join any group under their own tenant ou, so a group named ``system_admin``
+   (or ``tenant_admin``, ``erasure_admin`` …) is dropped on read, whatever
+   ``SHARE_ADMIN_ROLES`` says (``tenant_access.is_reserved_role_name``,
+   PLAN_security_and_function_gaps.md S1/S12).
 
 LDAP being unreachable **denies**; it never degrades to "no roles". An empty
 role list is a legitimate answer that silently strips access inside a gated
@@ -50,6 +54,7 @@ from ldap3 import ALL, SUBTREE, Connection, Server
 from ldap3.core.exceptions import LDAPException
 
 from .config import Config
+from .tenant_access import is_reserved_role_name, strip_reserved_roles
 
 log = logging.getLogger("share_service.ldap_roles")
 
@@ -92,7 +97,7 @@ def _resolve_against(uri: str, cfg: Config, username: str) -> List[str]:
                    search_scope=SUBTREE, attributes=["cn"])
         for entry in svc.entries:
             cn = str(entry.cn)
-            if cn and cn not in roles:
+            if cn and cn not in roles and not is_reserved_role_name(cn):
                 roles.append(cn)
         return roles
     finally:
@@ -103,7 +108,8 @@ def _resolve_against(uri: str, cfg: Config, username: str) -> List[str]:
 
 
 def resolve_raw_roles(cfg: Config, username: str) -> List[str]:
-    """Every group the user belongs to, verbatim — including the admin groups.
+    """Every group the user belongs to, verbatim — including the admin groups,
+    but never a reserved name (those confer nothing from a tenant's directory).
 
     Used for the *creation gate* (spec §8.1), which asks whether the caller is in
     the `share_external` group. Never pass this to a delegated call; use
@@ -120,9 +126,10 @@ def resolve_raw_roles(cfg: Config, username: str) -> List[str]:
 
 
 def strip_admin_roles(cfg: Config, roles: List[str]) -> List[str]:
-    """Remove every role that would trigger the core's ACL bypass (spec §6.3)."""
+    """Remove every role that would trigger the core's ACL bypass (spec §6.3):
+    the configured admin roles, and every reserved name whatever the config."""
     banned = {r.lower() for r in cfg.admin_roles}
-    return [r for r in roles if r.lower() not in banned]
+    return [r for r in strip_reserved_roles(roles) if r.lower() not in banned]
 
 
 def resolve_share_roles(cfg: Config, username: str) -> List[str]:
