@@ -692,6 +692,22 @@ def provenance_for_files(conn, file_uids) -> dict:
     }
 
 
+# The rule revoke_all_for_creator applies, as a count. One WHERE for both, so
+# the number the console shows is the number the button will revoke (F7).
+_LIVE_FOR_CREATOR = """lower(created_by) = lower(%s)
+                  AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())"""
+
+
+def count_live_for_creator(conn, created_by: str) -> int:
+    """How many links revoke_all_for_creator would revoke now: every live link
+    of the creator, whatever other filters a console has applied and past its
+    row cap."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM share_links WHERE " + _LIVE_FOR_CREATOR,
+                    (created_by,))
+        return int(cur.fetchone()[0])
+
+
 def revoke_all_for_creator(conn, created_by: str,
                            revoked_by: str) -> List[Tuple[str, str]]:
     """The departed-employee action: end every live link one person left open.
@@ -705,10 +721,8 @@ def revoke_all_for_creator(conn, created_by: str,
     """
     with conn.cursor() as cur:
         cur.execute(
-            """UPDATE share_links SET revoked_at = now(), revoked_by = %s
-                WHERE lower(created_by) = lower(%s)
-                  AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())
-             RETURNING link_uid, resource_uid""",
+            "UPDATE share_links SET revoked_at = now(), revoked_by = %s"
+            " WHERE " + _LIVE_FOR_CREATOR + " RETURNING link_uid, resource_uid",
             (revoked_by, created_by))
         rows = [(str(r[0]), str(r[1]) if r[1] else "") for r in cur.fetchall()]
     conn.commit()

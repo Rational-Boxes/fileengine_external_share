@@ -314,6 +314,45 @@ def test_an_admin_may_read_someone_elses_ledger(client, admin, cfg, conn):
 
 # --- revoke all -----------------------------------------------------------
 
+# F7: the bulk button's count is the server's, not the rows on screen. The
+# server revokes every live link of the creator, whatever the other filters
+# hide and past the 500-row cap, so the button must say that number.
+
+def test_the_creator_filter_reports_every_live_link_of_that_creator(client, admin, cfg, conn):
+    leaver = f"leaver-{uuid.uuid4().hex[:8]}@rationalboxes.com"
+    _mint(cfg, conn, created_by=leaver, path="/projects/acme/a.txt")
+    _mint(cfg, conn, created_by=leaver, path="/projects/acme/b.txt")
+    _mint(cfg, conn, created_by=leaver, path="/elsewhere/c.txt")      # hidden by the folder filter
+    gone = _mint(cfg, conn, created_by=leaver, path="/projects/acme/d.txt")
+    links.revoke(conn, gone.link_uid, ADMIN)                           # not live: not counted
+    _mint(cfg, conn, created_by=OTHER, path="/projects/acme/e.txt")    # someone else's
+
+    r = client.get("/share/v1/links", params={"all": "true", "creator": leaver,
+                                              "subtree": "/projects/acme"}, headers=admin)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert len(body["links"]) == 2
+    assert body["creator_live_total"] == 3
+
+
+def test_the_total_matches_what_revoke_all_then_revokes(client, admin, cfg, conn):
+    leaver = f"leaver-{uuid.uuid4().hex[:8]}@rationalboxes.com"
+    for _ in range(3):
+        _mint(cfg, conn, created_by=leaver)
+    total = client.get("/share/v1/links", params={"all": "true", "creator": leaver,
+                                                  "status": "revoked"},
+                       headers=admin).json()["creator_live_total"]
+    revoked = client.post("/share/v1/admin/revoke-all", json={"creator": leaver},
+                          headers=admin).json()["revoked"]
+    assert total == revoked == 3
+
+
+def test_without_a_creator_filter_there_is_no_total(client, admin, cfg, conn):
+    r = client.get("/share/v1/links", params={"all": "true"}, headers=admin)
+    assert r.status_code == 200
+    assert "creator_live_total" not in r.json()
+
+
 def test_revoke_all_ends_one_creators_live_links_and_nobody_elses(client, admin,
                                                                   cfg, conn):
     leaver = f"leaver-{uuid.uuid4().hex[:8]}@rationalboxes.com"

@@ -690,6 +690,11 @@ def list_my_links(request: Request, live: bool = True, all: bool = False,
             rows = links.list_for_tenant(
                 conn, live_only=live, creator=creator, recipient=recipient,
                 subtree=subtree, status=status_filter)
+            # What "Revoke all" would end (F7): every live link of the creator,
+            # which the rows on screen undercount whenever another filter or
+            # the row cap is in play.
+            creator_live_total = (links.count_live_for_creator(conn, creator.strip())
+                                  if creator.strip() else None)
         except ValueError as e:
             # An unknown status used to come back as an empty list — which a
             # console reads as "nothing matches".
@@ -698,7 +703,7 @@ def list_my_links(request: Request, live: bool = True, all: bool = False,
     finally:
         conn.close()
 
-    return {"links": [
+    out = {"links": [
         # The extra columns exist only on this view. `creator` is the
         # departed-employee query's pivot, so it is first-class here while the
         # owner-side view has no use for it.
@@ -712,6 +717,9 @@ def list_my_links(request: Request, live: bool = True, all: bool = False,
         "scope": "tenant",
         # Surfaced, never silent: see links.list_for_tenant.
         "truncated": bool(rows and rows[0].get("truncated"))}
+    if creator_live_total is not None:
+        out["creator_live_total"] = creator_live_total
+    return out
 
 
 class ProvenanceRequest(BaseModel):
