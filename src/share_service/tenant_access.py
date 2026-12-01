@@ -50,6 +50,16 @@ except Exception:                       # pragma: no cover - exercised by import
     class LDAPException(Exception):
         pass
 
+
+def escape_filter_value(value) -> str:
+    """RFC 4515: a value placed in a search filter, with its specials escaped,
+    so a name can never add a condition or a wildcard to the filter. (Local
+    rather than ldap3's, which this module may run without.)"""
+    out = []
+    for ch in str(value):
+        out.append("\\%02x" % ord(ch) if ch in "\\*()\x00" else ch)
+    return "".join(out)
+
 log = logging.getLogger(__name__)
 
 
@@ -115,7 +125,7 @@ def roles_in_tenant(svc, cfg, user_dn: str, tenant: str) -> list[str]:
     roles: list[str] = []
     try:
         svc.search(tenant_role_base(cfg, tenant),
-                   f"(&(objectClass=groupOfNames)(member={user_dn}))",
+                   f"(&(objectClass=groupOfNames)(member={escape_filter_value(user_dn)}))",
                    search_scope=SUBTREE, attributes=["cn"])
     except LDAPException:
         log.warning("tenant_access: role lookup failed for %s in %s",
