@@ -126,8 +126,10 @@ def test_create_list_get_revoke(cfg, client, auth, root_dir):
     assert r.status_code == 201, r.text
     created = r.json()
 
-    # The secret exists exactly once, in this response (spec §8.2).
-    assert created["secret_shown_once"] is True
+    # The secret is shown once unless the deployment seals it for a later
+    # reveal (seal.py); either way this response says which.
+    assert created["secret_shown_once"] is (cfg.link_seal_key is None)
+    assert created["revealable"] is (cfg.link_seal_key is not None)
     link_uid = created["link_uid"]
 
     # The URL the creator copies, in full but for the secret: scheme, the

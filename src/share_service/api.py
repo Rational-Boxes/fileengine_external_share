@@ -36,6 +36,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
 from . import audience, core_client, db, links, media_client, media_door, preflight, snapshot as snapshot_mod
+from . import seal as seal_mod
 from .audit import AuditUnavailable, get_emitter
 from .auth import Caller, get_caller
 from .config import Config
@@ -318,6 +319,38 @@ def _public_url(cfg: Config, request: Request, tenant: str,
     return f"{tenant_origin(cfg, request, tenant)}/s/{link_uid}.{secret}"
 
 
+def _secret_urls(cfg: Config, request: Request, tenant: str,
+                 link: links.Link, secret: str) -> dict:
+    """Every address that carries the secret: the landing URL, and for a media
+    link the media door's own address (MEDIA_SHARE.md §9), from which the SPA
+    builds the email and embed snippets. ``media_url`` is absent when no media
+    origin is configured rather than pointing at the wrong one."""
+    out = {"url": _public_url(cfg, request, tenant, link.link_uid, secret)}
+    if link.kind == KIND_MEDIA:
+        origin = media_origin(cfg, request, tenant)
+        if origin:
+            out["media_url"] = f"{origin}/media/v1/{link.link_uid}?k={secret}"
+    return out
+
+
+def _creator_link_for_secret(conn, link_uid: str, caller: Caller) -> links.Link:
+    """The link, for its CREATOR only, and only while it can still work.
+
+    No admin reach (``cfg`` deliberately not passed to _owned_link): the
+    console may end a link but never hand out its address — a tenant admin
+    reading the URL would be a redemption path with nobody's name on it. A
+    dead link is refused: its URL opens nothing, and reissuing it would make
+    the audit trail claim access was given again (the same rule as widening
+    one, see Link.is_dead).
+    """
+    link = _owned_link(conn, link_uid, caller)
+    if link.is_dead:
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            {"error": "link_dead", "status": link.status(),
+                             "message": "This link no longer works, so there is nothing to show."})
+    return link
+
+
 # --- routes ---------------------------------------------------------------
 
 def _bearer(request: Request) -> str:
@@ -385,6 +418,9 @@ def capabilities(request: Request, caller: Caller = Depends(get_caller)) -> dict
     which the create call checks and explains."""
     cfg = _config(request)
     return {"enabled": bool(cfg.enabled),
+            # reveal: new links can be shown again; reissue: any live link can
+            # get a new address (the way back for links minted hash-only).
+            "links": {"reveal": cfg.link_seal_key is not None, "reissue": True},
             "expiry": {"no_expiry": bool(cfg.allow_no_expiry),
                        "max_ttl_days": cfg.max_ttl_days,
                        "default_ttl_days": cfg.default_ttl_days},
@@ -591,7 +627,7 @@ def create_link(resource_uid: str, body: CreateLinkRequest, request: Request,
             # Recorded in the cross-tenant directory too, so a recipient — who
             # arrives with no tenant context at all — can be routed to the right
             # schema. Without it a link outside the default tenant is unfindable.
-            tenant=caller.tenant,
+            tenant=caller.tenant, seal_key=cfg.link_seal_key,
             pinned_version=pinned_version,
             follow_folder=body.follow_folder, include_subdirs=body.include_subdirs,
             landing_prefix=body.landing_prefix, ext_allowlist=body.ext_allowlist,
@@ -631,15 +667,9 @@ def create_link(resource_uid: str, body: CreateLinkRequest, request: Request,
         conn.close()
 
     payload = _link_json(link)
-    payload["url"] = _public_url(cfg, request, caller.tenant, link.link_uid, secret)
-    if link.kind == KIND_MEDIA:
-        # The media door's own address, for an embed (MEDIA_SHARE.md §9). Carries
-        # the secret like the landing URL does; absent when no media origin is
-        # configured rather than pointing at the wrong one.
-        origin = media_origin(cfg, request, caller.tenant)
-        if origin:
-            payload["media_url"] = f"{origin}/media/v1/{link.link_uid}?k={secret}"
-    payload["secret_shown_once"] = True
+    payload.update(_secret_urls(cfg, request, caller.tenant, link, secret))
+    payload["secret_shown_once"] = cfg.link_seal_key is None
+    payload["revealable"] = cfg.link_seal_key is not None
     if snap is not None:
         # The numbers the creator pastes into their own email (spec §13-R9),
         # and the ones that make the archive size a decision rather than a
@@ -991,6 +1021,86 @@ def revoke_link(link_uid: str, request: Request,
                                 "link revoked, but the audit record could not be "
                                 "written — report this")
     return {"link_uid": link_uid, "revoked": True, "changed": changed}
+
+
+@router.post("/links/{link_uid}/reveal")
+def reveal_link(link_uid: str, request: Request,
+                caller: Caller = Depends(get_caller)) -> dict:
+    """The link's URL (and media address) again, for its creator.
+
+    POST, not GET: it hands out a working grant, so it should not be cached,
+    prefetched or replayed from history. Audited fail-closed like creation —
+    showing the URL is giving the access again.
+
+    409 ``not_recoverable`` when the row keeps no sealed secret (minted
+    before sealing, or with no key configured) or it does not open under the
+    current key; the answer for those is POST .../reissue.
+    """
+    cfg = _config(request)
+    conn = db.connect_for_tenant(cfg, caller.tenant, provision=True)
+    try:
+        link = _creator_link_for_secret(conn, link_uid, caller)
+        sealed, stored_hash = links.sealed_secret(conn, link_uid)
+    finally:
+        conn.close()
+    try:
+        secret = seal_mod.unseal(cfg.link_seal_key, link_uid, sealed)
+    except seal_mod.SealUnavailable as e:
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            {"error": "not_recoverable", "reason": str(e),
+                             "message": "This link was created before links could be "
+                                        "shown again. Reissue it to get a new address; "
+                                        "the old one will stop working."})
+    if not links.secret_matches(secret, stored_hash):
+        # Sealed under one secret, hashed under another: never hand out a URL
+        # that would not open the link.
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            {"error": "not_recoverable", "reason": "sealed secret is stale",
+                             "message": "This link's address cannot be shown. Reissue it."})
+    try:
+        get_emitter(cfg).emit_or_raise(
+            action="share_link_reveal", outcome="ok", category="permission",
+            actor=caller.user, tenant=caller.tenant, target_uid=link.resource_uid,
+            source_addr=caller.source_addr, request_id=link_uid,
+            detail={"link_uid": link_uid, "kind": link.kind})
+    except AuditUnavailable:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                            "link not shown: the audit record could not be written")
+    payload = _link_json(link)
+    payload.update(_secret_urls(cfg, request, caller.tenant, link, secret))
+    payload["revealable"] = True
+    return payload
+
+
+@router.post("/links/{link_uid}/reissue")
+def reissue_link(link_uid: str, request: Request,
+                 caller: Caller = Depends(get_caller)) -> dict:
+    """A new secret for a live link: new URL, email and embed code. The old
+    address stops working at once; sessions already open run to their own
+    expiry. Everything else — recipients, budgets, audience — stays.
+
+    The way back for a link minted hash-only, and the answer to a URL that
+    leaked. The rotation commits only after its audit record is written.
+    """
+    cfg = _config(request)
+    conn = db.connect_for_tenant(cfg, caller.tenant, provision=True)
+    try:
+        link = _creator_link_for_secret(conn, link_uid, caller)
+        try:
+            secret = links.reissue_audited(conn, cfg, link, actor=caller.user,
+                                           tenant=caller.tenant,
+                                           source_addr=caller.source_addr)
+        except AuditUnavailable:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                                "link not reissued: the audit record could not be written")
+    finally:
+        conn.close()
+    payload = _link_json(link)
+    payload.update(_secret_urls(cfg, request, caller.tenant, link, secret))
+    payload["reissued"] = True
+    payload["secret_shown_once"] = cfg.link_seal_key is None
+    payload["revealable"] = cfg.link_seal_key is not None
+    return payload
 
 
 @router.get("/links/{link_uid}/recipients")

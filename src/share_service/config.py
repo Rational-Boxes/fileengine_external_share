@@ -206,6 +206,12 @@ class Config:
         # its use/byte budget, its recipient list, revocation, and the creator's
         # own live access (redemptions run as the creator).
         self.allow_no_expiry = _bool("SHARE_ALLOW_NO_EXPIRY", True)
+        # Seals each new link's secret so its creator can show the URL and the
+        # email/embed snippets again later (seal.py). Unset = links are kept
+        # hash-only as before: they can be reissued, never revealed. Parsed
+        # here so a malformed key fails the start, not the first reveal.
+        from .seal import parse_key
+        self.link_seal_key = parse_key(_env("SHARE_LINK_SEAL_KEY", ""))
         # A redemption session, not an HTTP request, is what consumes a use
         # (spec §6.4) -- so this is how long Range continuations and retries
         # may keep riding one redemption_uid.

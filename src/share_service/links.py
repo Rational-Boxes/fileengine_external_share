@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, List, Optional, Tuple
 
+from . import seal as seal_mod
 from .config import Config
 from .schema import (ACCESS_CLAIMED, ACCESS_OPEN, ACCESS_VERIFIED, KIND_FILE_DOWNLOAD,
                      KIND_FOLDER_DOWNLOAD, KIND_MEDIA, KIND_UPLOAD)
@@ -210,11 +211,13 @@ def _row_to_link(row: tuple) -> Link:
 def create(conn, *, kind: int, resource_uid: str, created_by: str,
            expires_at: Optional[datetime], recipients: Iterable[str],
            secret: Optional[str] = None, tenant: str = "",
+           seal_key: Optional[bytes] = None,
            **budgets: Any) -> tuple[Link, str]:
     """Insert a link and its recipient allowlist. Returns (link, plaintext secret).
 
-    The secret is returned, never stored — this is the only moment it exists
-    outside the creator's clipboard.
+    The plaintext is never stored. With ``seal_key`` the row also keeps it
+    sealed (seal.py) so the creator can see the link again; without one, this
+    is the only moment it exists outside the creator's clipboard.
     """
     secret = secret or mint_secret()
     link_uid = str(uuid.uuid4())
@@ -250,9 +253,9 @@ def create(conn, *, kind: int, resource_uid: str, created_by: str,
                   resource_depth, resource_path, access_mode, max_viewers,
                   allowed_embed_origins, display_name, media_state, media_version,
                   duration_ms, output_bytes, poster_uid, allow_download,
-                  follow_link_url, follow_link_title)
+                  follow_link_url, follow_link_title, secret_sealed)
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                       %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                       %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (link_uid, kind, resource_uid, hash_secret(secret), created_by, expires_at,
              fields["max_uses"], fields["max_uses_per_recipient"], fields["max_bytes"],
              fields["max_file_bytes"], fields["max_files"], fields["pinned_version"],
@@ -263,7 +266,8 @@ def create(conn, *, kind: int, resource_uid: str, created_by: str,
              fields["allowed_embed_origins"], fields["display_name"],
              fields["media_state"], fields["media_version"], fields["duration_ms"],
              fields["output_bytes"], fields["poster_uid"], bool(fields["allow_download"]),
-             fields["follow_link_url"], fields["follow_link_title"]))
+             fields["follow_link_url"], fields["follow_link_title"],
+             seal_mod.seal(seal_key, link_uid, secret)))
 
         for email in recipients:
             cur.execute(
@@ -282,6 +286,63 @@ def create(conn, *, kind: int, resource_uid: str, created_by: str,
                 (link_uid, tenant))
     conn.commit()
     return get(conn, link_uid), secret
+
+
+def sealed_secret(conn, link_uid: str) -> tuple[Optional[bytes], bytes]:
+    """(sealed secret or None if minted hash-only, secret_hash) — read together
+    so a reveal can check the one against the other."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT secret_sealed, secret_hash FROM share_links WHERE link_uid = %s",
+                    (link_uid,))
+        row = cur.fetchone()
+    if row is None:
+        raise LinkNotFound(link_uid)
+    return (bytes(row[0]) if row[0] is not None else None), bytes(row[1])
+
+
+def rotate_secret(conn, link_uid: str, *, seal_key: Optional[bytes]) -> str:
+    """Give a link a new secret. Every URL, email and embed carrying the old
+    one stops opening the link from this moment.
+
+    Does NOT commit: the caller writes the audit record first and commits only
+    if that succeeds, so a reissue nobody can account for does not stand.
+    Sessions already open keep running to their own expiry — they were
+    established with the old secret and are not re-checked against it.
+    """
+    secret = mint_secret()
+    with conn.cursor() as cur:
+        cur.execute(
+            """UPDATE share_links SET secret_hash = %s, secret_sealed = %s
+               WHERE link_uid = %s""",
+            (hash_secret(secret), seal_mod.seal(seal_key, link_uid, secret), link_uid))
+        if cur.rowcount != 1:
+            raise LinkNotFound(link_uid)
+    return secret
+
+
+def reissue_audited(conn, cfg: Config, link: Link, *, actor: str, tenant: str,
+                    source_addr: str = "", by: str = "") -> str:
+    """Rotate, write ``share_link_reissue`` fail-closed, then commit. Raises
+    AuditUnavailable (after rolling back) when the record cannot be written.
+
+    Shared by the creator's route and tools/reissue_links.py, so the one-off
+    operator run leaves the same audit trail as a click in the Share tab.
+    """
+    from .audit import AuditUnavailable, get_emitter
+    secret = rotate_secret(conn, link.link_uid, seal_key=cfg.link_seal_key)
+    try:
+        get_emitter(cfg).emit_or_raise(
+            action="share_link_reissue", outcome="ok", category="permission",
+            actor=actor, tenant=tenant, target_uid=link.resource_uid,
+            source_addr=source_addr, request_id=link.link_uid,
+            detail={"link_uid": link.link_uid, "kind": link.kind,
+                    "sealed": cfg.link_seal_key is not None,
+                    **({"by": by} if by else {})})
+    except AuditUnavailable:
+        conn.rollback()
+        raise
+    conn.commit()
+    return secret
 
 
 def tenant_for_link(conn, link_uid: str) -> Optional[str]:
