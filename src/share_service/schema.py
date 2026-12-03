@@ -170,6 +170,10 @@ def _ddl(schema: str) -> list[str]:
         f"ALTER TABLE {s}.share_links ADD COLUMN IF NOT EXISTS failed_addresses TEXT[];",
         f"ALTER TABLE {s}.share_links ADD COLUMN IF NOT EXISTS resource_depth INTEGER;",
         f"ALTER TABLE {s}.share_links ADD COLUMN IF NOT EXISTS resource_path TEXT;",
+        # The secret sealed under SHARE_LINK_SEAL_KEY (seal.py), so the creator
+        # can see the link again. NULL = minted before this column or with no
+        # key configured: reissue is that link's only way back.
+        f"ALTER TABLE {s}.share_links ADD COLUMN IF NOT EXISTS secret_sealed BYTEA;",
         f"CREATE INDEX IF NOT EXISTS share_links_resource ON {s}.share_links (resource_uid);",
         f"CREATE INDEX IF NOT EXISTS share_links_creator  ON {s}.share_links (created_by);",
         f"CREATE INDEX IF NOT EXISTS share_links_live     ON {s}.share_links (expires_at) "
