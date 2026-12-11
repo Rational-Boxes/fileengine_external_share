@@ -59,6 +59,7 @@ import logging
 from typing import List
 
 from ldap3 import ALL, SUBTREE, Connection, Server
+from ldap3.utils.conv import escape_filter_chars
 from ldap3.core.exceptions import LDAPException
 
 from .config import Config
@@ -102,7 +103,7 @@ def _resolve_against(uri: str, cfg: Config, username: str, tenant: str) -> List[
         # so a uid-only filter matches nothing and the caller sees a flat 401
         # indistinguishable from a wrong password.
         try:
-            svc.search(cfg.ldap_user_base, f"(|(uid={username})(mail={username}))",
+            svc.search(cfg.ldap_user_base, f"(|(uid={escape_filter_chars(username)})(mail={escape_filter_chars(username)}))",
                        search_scope=SUBTREE, attributes=["cn"])
         except LDAPException as e:
             raise LdapUnavailable(f"{uri}: {e}") from e
@@ -114,7 +115,7 @@ def _resolve_against(uri: str, cfg: Config, username: str, tenant: str) -> List[
         # THIS tenant's groups only — never the union across tenants.
         try:
             svc.search(tenant_role_base(cfg, tenant),
-                       f"(&(objectClass=groupOfNames)(member={user_dn}))",
+                       f"(&(objectClass=groupOfNames)(member={escape_filter_chars(user_dn)}))",
                        search_scope=SUBTREE, attributes=["cn"])
         except LDAPException as e:
             raise LdapUnavailable(f"{uri}: {e}") from e
