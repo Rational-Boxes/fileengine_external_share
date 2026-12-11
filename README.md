@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/logo-dark-bg.svg">
+    <img src="assets/branding/logo-light-bg.svg" alt="FileEngine logo" width="160">
+  </picture>
+</p>
+
 # share_service
 
 > **M0 complete** (2026-08-20) — an authenticated user can mint, list and revoke
