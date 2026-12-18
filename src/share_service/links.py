@@ -922,6 +922,24 @@ def clamp_expiry(cfg: Config, requested: Optional[datetime],
     return min(chosen, cap)
 
 
+def check_max_uses(cfg: Config, kind: int, max_uses: int) -> None:
+    """Validate a non-media link's use budget (spec §9). ``0`` is unlimited.
+
+    A download link (file or folder) may be unlimited whatever the deployment
+    cap: the cap bounds a chosen number, it does not force one. A drop box may
+    not, since ``max_uses`` is one of its four independent flood bounds
+    (§6.4). With the cap at ``0`` every positive number is accepted."""
+    if max_uses < 0:
+        raise ValueError("max_uses must be 0 (unlimited) or more")
+    cap = cfg.max_uses_cap
+    if kind == KIND_UPLOAD and cap and max_uses == 0:
+        raise ValueError(f"max_uses must be between 1 and {cap}")
+    if cap and max_uses > cap:
+        raise ValueError(f"max_uses must be {cap} or fewer (0 = unlimited)"
+                         if kind != KIND_UPLOAD else
+                         f"max_uses must be between 1 and {cap}")
+
+
 def kind_matches_resource(kind: int, is_dir: bool) -> bool:
     """File for kinds 0 and 3, directory for kinds 1 and 2 (spec §6.1)."""
     if kind in (KIND_FILE_DOWNLOAD, KIND_MEDIA):
