@@ -1372,7 +1372,7 @@ feature (§4).
 | `share.max_body_bytes` | `100 MiB` | Request-body cap on the public prefix. Replaces the bridge's `max_body_bytes`, which no longer sits in front of this traffic. |
 | `share.max_ttl_days` | `30` | Cap on `expires_at`; the UI cannot offer longer. |
 | `share.allow_no_expiry` | `true` | Whether a creator may choose **No expiry** (`no_expiry: true`, stored as a NULL `expires_at`). Advertised in `/capabilities` as `expiry.no_expiry`; the UI offers the choice only when it is. (§13-R14) |
-| `share.max_uses_cap` | `100` | Cap on `max_uses`; `0` (unlimited) is only accepted if this is `0`. |
+| `share.max_uses_cap` | `100` | Cap on a chosen `max_uses`. `0` (unlimited) is always accepted for a download link (kinds 0 and 2: the Share tab's **Limit downloads** box unticked); a drop box (kind 1) may be unlimited only if this is `0`, since `max_uses` is one of its flood bounds (§6.4). |
 | `share.default_ttl_days` | `7` | Pre-filled in the UI. |
 | `share.session_ttl_seconds` | `3600` | Redemption-session lifetime (§6.4). |
 | `share.max_sessions_per_hour` | `20` | Sessions one link may open per hour, independent of the use cap (§8.4). |

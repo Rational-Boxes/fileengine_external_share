@@ -525,10 +525,11 @@ def create_link(resource_uid: str, body: CreateLinkRequest, request: Request,
         raise HTTPException(status.HTTP_400_BAD_REQUEST,
                             {"error": "display_name_required",
                              "message": "an open link needs a public title"})
-    if (not is_media and cfg.max_uses_cap
-            and (body.max_uses == 0 or body.max_uses > cfg.max_uses_cap)):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                            f"max_uses must be between 1 and {cfg.max_uses_cap}")
+    if not is_media:
+        try:
+            links.check_max_uses(cfg, body.kind, body.max_uses)
+        except ValueError as e:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
 
     # --- gate 2 (per-resource) + the pre-flight ---------------------------
     # These are the same check: the pre-flight runs exactly what a redemption

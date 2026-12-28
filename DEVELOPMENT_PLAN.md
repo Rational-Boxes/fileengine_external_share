@@ -247,7 +247,8 @@ the public door):
 
 8. Kind/type mismatch refused (file link on a directory and vice versa).
 9. `expires_at` beyond `share.max_ttl_days` refused; `max_uses` beyond
-   `share.max_uses_cap` refused.
+   `share.max_uses_cap` refused (`0` = unlimited is accepted for download
+   links; a drop box needs 1..cap).
 10. At least one recipient required; more than `share.max_recipients` refused;
     addresses normalized (lowercased, trimmed) and de-duplicated.
 11. Revocation is idempotent; a revoked link still lists (it is evidence) with a
