@@ -35,7 +35,8 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
-from share_service import api, core_client, db, links, media_client, media_events, preflight
+from share_service import (api, core_client, db, links, media_client, media_events, preflight,
+                           token_revocation)
 from share_service.app import create_app
 from share_service.config import Config
 from share_service.schema import KIND_MEDIA
@@ -139,6 +140,11 @@ def world(cfg, monkeypatch):
     """The creation route with LDAP, the core and CSAI at their seams."""
     em = _Emitter()
     monkeypatch.setattr(api, "get_emitter", lambda c: em)
+    # The revocation checks ask Redis and fail closed without it. Since S5 added
+    # the per-user epoch (2026-11-29), every request here was a 401 before it
+    # reached the code under test; revocation has its own suites.
+    monkeypatch.setattr(token_revocation, "permits", lambda jti: True)
+    monkeypatch.setattr(token_revocation, "permits_user", lambda *a: True)
     w = types.SimpleNamespace(em=em, open_group=True, share_group=True,
                               state=_state(), published=[], refuse=None, core=_Core())
     monkeypatch.setattr(api, "in_share_group", lambda c, u, t: w.share_group)
@@ -644,6 +650,56 @@ def test_only_a_media_link_takes_a_follow_link(world):
     r = world.client.post(f"/share/v1/nodes/{uuid.uuid4()}/links", headers=world.auth,
                           json={"kind": 0, "recipients": ["a@example.com"],
                                 "follow_link_url": "https://example.com"})
+    assert r.status_code == 400
+
+
+def test_a_video_can_show_several_links_in_order(world, conn):
+    r = _create(world, follow_links=[
+        {"url": "https://example.com/report", "title": "The full report"},
+        {"url": " http://example.org/pricing "},
+        {"url": "", "title": ""},                                   # a blank form row
+        {"url": "https://example.net/book", "title": "Book a call"}])
+    assert r.status_code == 201, r.text
+    b = r.json()
+    assert b["follow_links"] == [
+        {"url": "https://example.com/report", "title": "The full report"},
+        {"url": "http://example.org/pricing", "title": "example.org"},
+        {"url": "https://example.net/book", "title": "Book a call"}]
+    # The first also fills the single-link fields: all an older build reads.
+    assert (b["follow_link_url"], b["follow_link_title"]) == ("https://example.com/report",
+                                                              "The full report")
+    listed = world.client.get(f"/share/v1/links/{b['link_uid']}", headers=world.auth).json()
+    assert listed["follow_links"] == b["follow_links"]
+
+
+def test_the_single_link_form_still_works_and_reads_as_a_list(world, conn):
+    b = _create(world, follow_link_url="https://example.com/more", follow_link_title="More").json()
+    assert b["follow_links"] == [{"url": "https://example.com/more", "title": "More"}]
+    assert _create(world).json()["follow_links"] == []
+
+
+def test_several_links_are_bounded_and_each_one_validated(world, conn):
+    five = [{"url": f"https://example.com/{i}"} for i in range(api.FOLLOW_LINKS_MAX)]
+    assert _create(world, follow_links=five).status_code == 201
+    six = five + [{"url": "https://example.com/6"}]
+    r = _create(world, follow_links=six)
+    assert r.status_code == 400 and r.json()["detail"]["error"] == "follow_link_invalid"
+    bad = _create(world, follow_links=[{"url": "https://example.com/ok"},
+                                       {"url": "javascript:alert(1)"}])
+    assert bad.status_code == 400 and bad.json()["detail"]["error"] == "follow_link_invalid"
+    assert _create(world, follow_links=[{"title": "No address"}]).status_code == 400
+
+
+def test_the_list_and_the_single_pair_are_not_sent_together(world):
+    r = _create(world, follow_link_url="https://example.com/a",
+                follow_links=[{"url": "https://example.com/b"}])
+    assert r.status_code == 400
+
+
+def test_only_a_media_link_takes_a_list_of_links(world):
+    r = world.client.post(f"/share/v1/nodes/{uuid.uuid4()}/links", headers=world.auth,
+                          json={"kind": 0, "recipients": ["a@example.com"],
+                                "follow_links": [{"url": "https://example.com"}]})
     assert r.status_code == 400
 
 
