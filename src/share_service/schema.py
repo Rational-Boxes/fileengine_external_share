@@ -191,6 +191,10 @@ def _ddl(schema: str) -> list[str]:
         # http(s) URL, opened in a new tab). Validated in api.py.
         f"ALTER TABLE {s}.share_links ADD COLUMN IF NOT EXISTS follow_link_url TEXT;",
         f"ALTER TABLE {s}.share_links ADD COLUMN IF NOT EXISTS follow_link_title TEXT;",
+        # Every link shown under the player, in order: [{"url", "title"}]. The
+        # two columns above keep the FIRST one, so a build that predates the
+        # list (and a rollback to one) still shows a link. NULL on older rows.
+        f"ALTER TABLE {s}.share_links ADD COLUMN IF NOT EXISTS follow_links JSONB;",
         f"ALTER TABLE {s}.share_links ADD COLUMN IF NOT EXISTS media_state TEXT;",
         # Stored so /peek and the embed answer without touching the core (§6.2
         # rule 4). Describe the newest published set this service has heard of.

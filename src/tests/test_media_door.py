@@ -747,6 +747,27 @@ def test_the_follow_link_comes_with_the_video_not_before_it(w):
     assert "follow_link" not in plain
 
 
+def test_every_follow_link_comes_with_the_video_in_order(w):
+    many = [{"url": "https://example.com/a", "title": "A"},
+            {"url": "https://example.com/b", "title": "B"}]
+    link, secret = _mint(w, "verified", recipients=["v@example.com"],
+                         follow_link_url=many[0]["url"], follow_link_title=many[0]["title"],
+                         follow_links=many)
+    assert "follow" not in str(w.client.get(f"/media/v1/{link}?k={secret}").json())
+    s = w.client.post(f"/media/v1/{link}/session?k={secret}", json={"email": "v@example.com"},
+                      headers={"X-Recipient-Token": "good-token"}).json()
+    assert s["follow_links"] == many
+    assert s["follow_link"] == many[0]          # what a player from before the list reads
+
+
+def test_a_row_from_before_the_list_still_shows_its_one_link(w):
+    link, secret = _mint(w, "verified", recipients=["v@example.com"],
+                         follow_link_url="https://example.com/more", follow_link_title="More")
+    s = w.client.post(f"/media/v1/{link}/session?k={secret}", json={"email": "v@example.com"},
+                      headers={"X-Recipient-Token": "good-token"}).json()
+    assert s["follow_links"] == [{"url": "https://example.com/more", "title": "More"}]
+
+
 def test_the_landing_peek_for_a_media_link_names_the_door_and_nothing_else(w):
     w.cfg.media_base_url = "https://{tenant}-media.example.com"
     link, secret = _mint(w, "claimed")

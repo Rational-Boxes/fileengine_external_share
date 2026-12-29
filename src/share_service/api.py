@@ -53,6 +53,11 @@ router = APIRouter(prefix="/share/v1", dependencies=[Depends(get_caller)])
 
 # --- request / response models -------------------------------------------
 
+class FollowLinkIn(BaseModel):
+    url: Optional[str] = None
+    title: Optional[str] = None
+
+
 class CreateLinkRequest(BaseModel):
     """Note there is no `resource_uid`: the target comes from the path, and for
     every later call from the stored row. Nor a `send_invite`: v1 sends no
@@ -95,6 +100,10 @@ class CreateLinkRequest(BaseModel):
     # more information, see <title>". Media links only.
     follow_link_url: Optional[str] = None
     follow_link_title: Optional[str] = None
+    # Several such links, shown in this order (at most FOLLOW_LINKS_MAX). The
+    # single pair above is the older form of the same thing; send one or the
+    # other, not both.
+    follow_links: Optional[List[FollowLinkIn]] = None
 
 
 #: What the creator of an open link is shown and must acknowledge (§5 rule 4).
@@ -139,6 +148,9 @@ def _embed_origins(raw: Optional[List[str]], *, mode: str = ACCESS_VERIFIED,
 
 FOLLOW_LINK_URL_MAX = 2048
 FOLLOW_LINK_TITLE_MAX = 120
+#: Links shown under one player. Enough for "the report, the pricing, book a
+#: call"; a list longer than this is a page of its own, not a sign-off.
+FOLLOW_LINKS_MAX = 5
 
 
 def _follow_link(url: Optional[str], title: Optional[str]) -> tuple[Optional[str], Optional[str]]:
@@ -178,6 +190,29 @@ def _follow_link(url: Optional[str], title: Optional[str]) -> tuple[Optional[str
     return url, (title or host)
 
 
+def _follow_links(body) -> list[dict]:
+    """The validated, ordered links for a media link: from ``follow_links``, or
+    from the older single ``follow_link_url``/``follow_link_title`` pair.
+    Wholly blank entries (an empty row left in a form) are dropped."""
+    if body.follow_links is not None and (body.follow_link_url or body.follow_link_title):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            {"error": "follow_link_invalid",
+                             "message": "send follow_links or follow_link_url, not both"})
+    pairs = ([(f.url, f.title) for f in body.follow_links] if body.follow_links is not None
+             else [(body.follow_link_url, body.follow_link_title)])
+    # Counted before validating, so a huge list costs nothing to refuse.
+    if len(pairs) > FOLLOW_LINKS_MAX:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            {"error": "follow_link_invalid",
+                             "message": f"at most {FOLLOW_LINKS_MAX} links can be shown with a video"})
+    out = []
+    for url, title in pairs:
+        url, title = _follow_link(url, title)
+        if url:
+            out.append({"url": url, "title": title})
+    return out
+
+
 class AddRecipientRequest(BaseModel):
     email: str
 
@@ -215,7 +250,8 @@ def _link_json(link: links.Link, *, status_override: Optional[str] = None) -> di
             "output_bytes": link.output_bytes, "poster_uid": link.poster_uid,
             "allow_download": link.allow_download,
             "follow_link_url": link.follow_link_url,
-            "follow_link_title": link.follow_link_title}
+            "follow_link_title": link.follow_link_title,
+            "follow_links": link.follow_link_list}
            if link.kind == KIND_MEDIA else {}),
     }
 
@@ -516,11 +552,10 @@ def create_link(resource_uid: str, body: CreateLinkRequest, request: Request,
     # whatever the internal naming says — "ACME-Q3-teardown-CONFIDENTIAL-v4" —
     # so an OPEN link must be given one; the others default below.
     display_name = (body.display_name or "").strip()[:200] or None
-    if not is_media and (body.follow_link_url or body.follow_link_title):
+    if not is_media and (body.follow_link_url or body.follow_link_title or body.follow_links):
         raise HTTPException(status.HTTP_400_BAD_REQUEST,
                             "follow_link_url is for a media link (kind 3)")
-    follow_url, follow_title = (_follow_link(body.follow_link_url, body.follow_link_title)
-                                if is_media else (None, None))
+    follow = _follow_links(body) if is_media else []
     if is_media and mode == ACCESS_OPEN and not display_name:
         raise HTTPException(status.HTTP_400_BAD_REQUEST,
                             {"error": "display_name_required",
@@ -639,7 +674,11 @@ def create_link(resource_uid: str, body: CreateLinkRequest, request: Request,
                 "display_name": display_name,
                 "poster_uid": poster_uid,
                 "allow_download": bool(body.allow_download),
-                "follow_link_url": follow_url, "follow_link_title": follow_title,
+                # The first link also fills the single-link columns, which is
+                # all a build from before the list reads.
+                "follow_link_url": follow[0]["url"] if follow else None,
+                "follow_link_title": follow[0]["title"] if follow else None,
+                "follow_links": follow or None,
                 **media_fields} if is_media else {}))
 
         if snap is not None:

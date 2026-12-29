@@ -99,10 +99,13 @@ function play(peek, s) {
   const v = el(peek.kind === 'audio' ? 'audio' : 'video', { controls: true, playsinline: true, src: src.url,
     poster: peek.poster ? `${peek.poster}?k=${encodeURIComponent(K)}` : false, autoplay: true })
   if (s.beacon) track(v, s.beacon, src.quality)
-  // The creator's sign-off link: a new tab, never this frame, and no opener or
-  // referrer handed to the destination.
-  const follow = followLink(s.follow_link)
-  show(el('h1', {}, peek.title || 'Shared video'), v, ...(follow ? [follow] : []))
+  // The creator's sign-off links: a new tab, never this frame, and no opener or
+  // referrer handed to the destination. `follow_link` alone is a session from
+  // a server that predates the list.
+  const list = Array.isArray(s.follow_links) ? s.follow_links : (s.follow_link ? [s.follow_link] : [])
+  const follow = list.map(followLink).filter(Boolean)
+  show(el('h1', {}, peek.title || 'Shared video'), v,
+    ...(follow.length ? [el('div', { class: 'fp-follow-list' }, ...follow)] : []))
 }
 
 function followLink(f) {

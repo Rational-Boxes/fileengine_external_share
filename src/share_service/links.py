@@ -36,6 +36,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, List, Optional, Tuple
 
+from psycopg.types.json import Jsonb
+
 from . import seal as seal_mod
 from .config import Config
 from .schema import (ACCESS_CLAIMED, ACCESS_OPEN, ACCESS_VERIFIED, KIND_FILE_DOWNLOAD,
@@ -128,6 +130,19 @@ class Link:
     allow_download: bool = False
     follow_link_url: Optional[str] = None
     follow_link_title: Optional[str] = None
+    follow_links: Optional[List[dict]] = None
+
+    @property
+    def follow_link_list(self) -> List[dict]:
+        """Every link to show under the player, in order. A row from before the
+        list existed carries only the single-link columns."""
+        if self.follow_links is not None:
+            return [{"url": f["url"], "title": f.get("title") or f["url"]}
+                    for f in self.follow_links if isinstance(f, dict) and f.get("url")]
+        if self.follow_link_url:
+            return [{"url": self.follow_link_url,
+                     "title": self.follow_link_title or self.follow_link_url}]
+        return []
 
     @property
     def is_revoked(self) -> bool:
@@ -184,7 +199,8 @@ _COLUMNS = """link_uid, kind, resource_uid, created_by, created_at, expires_at,
               locked_until, note, resource_depth, resource_path,
               access_mode, max_viewers, allowed_embed_origins, display_name,
               media_state, media_version, duration_ms, output_bytes, poster_uid,
-              parked_until, allow_download, follow_link_url, follow_link_title"""
+              parked_until, allow_download, follow_link_url, follow_link_title,
+              follow_links"""
 
 
 def _row_to_link(row: tuple) -> Link:
@@ -203,7 +219,8 @@ def _row_to_link(row: tuple) -> Link:
         display_name=row[29], media_state=row[30], media_version=row[31],
         duration_ms=row[32], output_bytes=row[33],
         poster_uid=str(row[34]) if row[34] else None, parked_until=row[35],
-        allow_download=bool(row[36]), follow_link_url=row[37], follow_link_title=row[38])
+        allow_download=bool(row[36]), follow_link_url=row[37], follow_link_title=row[38],
+        follow_links=row[39])
 
 
 # --- writes --------------------------------------------------------------
@@ -232,7 +249,7 @@ def create(conn, *, kind: int, resource_uid: str, created_by: str,
         "allowed_embed_origins": None, "display_name": None, "media_state": None,
         "media_version": None, "duration_ms": None, "output_bytes": None,
         "poster_uid": None, "allow_download": False,
-        "follow_link_url": None, "follow_link_title": None,
+        "follow_link_url": None, "follow_link_title": None, "follow_links": None,
     }
     # Reject rather than ignore. Filtering silently to the known keys turns a
     # typo — or a newly added budget the INSERT does not carry yet — into a
@@ -253,9 +270,9 @@ def create(conn, *, kind: int, resource_uid: str, created_by: str,
                   resource_depth, resource_path, access_mode, max_viewers,
                   allowed_embed_origins, display_name, media_state, media_version,
                   duration_ms, output_bytes, poster_uid, allow_download,
-                  follow_link_url, follow_link_title, secret_sealed)
+                  follow_link_url, follow_link_title, follow_links, secret_sealed)
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                       %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                       %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (link_uid, kind, resource_uid, hash_secret(secret), created_by, expires_at,
              fields["max_uses"], fields["max_uses_per_recipient"], fields["max_bytes"],
              fields["max_file_bytes"], fields["max_files"], fields["pinned_version"],
@@ -267,6 +284,7 @@ def create(conn, *, kind: int, resource_uid: str, created_by: str,
              fields["media_state"], fields["media_version"], fields["duration_ms"],
              fields["output_bytes"], fields["poster_uid"], bool(fields["allow_download"]),
              fields["follow_link_url"], fields["follow_link_title"],
+             Jsonb(fields["follow_links"]) if fields["follow_links"] is not None else None,
              seal_mod.seal(seal_key, link_uid, secret)))
 
         for email in recipients:
