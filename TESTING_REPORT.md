@@ -158,3 +158,53 @@ All are `xfail(strict=True, raises=AssertionError)`, so they flip to a failure w
 - `schema_name` lower-cases and maps every non-alnum to `_`, so distinct tenant
   strings can share a schema (`Acme-1` / `acme_1`); harmless while tenant ids are
   constrained elsewhere, but bug 1 lets arbitrary strings reach it.
+
+## Resolved (fix/hardening-findings, 2026-12-30)
+
+| bug | fix |
+|---|---|
+| 1 anonymous `X-Tenant` provisioned schemas (P0) | `db.connect_for_tenant(..., existing_only=True)` raises `TenantNotProvisioned` when the tenant has no schema (checked in `pg_namespace`, no DDL); `public._resolve` uses it and answers the uniform 404, audited as `unknown_tenant` under the **default** tenant (the caller's string is never used as an audit tenant). An existing schema is still migrated as before; authenticated / internal provisioning is unchanged. |
+| 2 huge `ttl_days` was a 500 | `links.clamp_expiry` maps `OverflowError` to the `ValueError` every bad expiry raises → **400** (the pinned test, and the existing refusal for `ttl_days=0`/past dates, use 400; FastAPI 422 is only for type errors). |
+| 3 NaN / lone surrogate turned a 422 into a 500 | `app._safe_validation_errors` + an app-level `RequestValidationError` handler: same `{"detail": [...]}` envelope, `input` dropped, `ctx`/`loc`/`msg` made UTF-8-safe and bounded. Covers deep-nested input too. |
+| 4 negative budgets accepted | `api._BUDGET_BOUNDS`: `max_uses`, `max_uses_per_recipient`, `max_files`, `max_viewers` in 0..2**31-1 and `max_bytes`, `max_file_bytes` in 0..2**63-1 (their column types), else 400 before the pre-flight. Also closes the "no upper bound → DB error" gap. `max_uses=0` stays unlimited for download kinds. |
+
+Tests: the four strict xfails in `src/tests/test_fuzz_found_bugs.py` are normal
+regression tests (plus `2**63` budgets, `Infinity`, a surrogate *key* and deep
+input cases); the bug tolerances in `test_fuzz_inputs.py` were removed.
+`test_public_tenant_gate.py`'s stub accepts the new keyword. Mutants M26–M29 added.
+
+`test_media_audience.py::test_a_thousand_viewers_are_one_write_per_debounce_window`
+was a harness fault exposed by the shared dev database: `run_due` takes the 50
+oldest dirty rows and the dev `tenant_default.share_audience_dirty` holds ~3600
+older leftovers (from 2026-12-16 on, not created by this work and not touched),
+so backdating by one hour never reached the head of the queue. The test now
+backdates to before the oldest queued row.
+
+**Results after the fixes** (dev Postgres :5434 / Redis :6379 / LDAP :1389 up,
+core :50051 and bridges down by instruction): **468 passed, 0 failed, 178 skipped**.
+The 178 skipped are every `test_live_*.py`: 165 by the gate naming core gRPC
+`localhost:50051` unreachable, 12 by `FE_PASS` and 1 by `FE_ERASE_*` (their own gates).
+Fuzz `test_fuzz_inputs.py` + `test_fuzz_found_bugs.py` at FUZZ_ITERATIONS=1000,
+seeds 20261230/7/8: green. Mutation harness: **29/29 killed**.
+
+## Decisions needed
+
+- None for these fixes. (Brief asked for 422 on a huge `ttl_days`; it is 400, the
+  status every other unusable expiry already gets and the pinned test asserted.)
+
+## Still open
+
+- Live suites not run (core and bridges down).
+- `links.split_token` unused; trailing-slash 307 at the public door;
+  `schema_name` collisions (`Acme-1`/`acme_1`) — now only reachable by existing
+  tenants on the public door.
+- The dev `share_audience_dirty` backlog above is fixture debris that other tests
+  keep projecting (with failing sidecar writes); worth a cleanup by its owner.
+
+## Deploy notes
+
+- Public door: a request whose `X-Tenant` names a tenant with no share schema now
+  gets the uniform 404 instead of creating one (no legitimate link can live there).
+- Link creation: budgets outside 0..column max are 400 (negative ones used to be
+  minted; huge ones were a 500). Huge `ttl_days` is 400.
+- Every 422 body no longer carries the `input` field of each error. No env key changed.
