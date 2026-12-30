@@ -515,3 +515,76 @@ def test_fuzz_public_door_answers_the_uniform_404(door):
                                 + "?k=" + links.mint_secret(), content=json.dumps(payload),
                                 headers={"Content-Type": "application/json"})
         assert resp.status_code in (404, 422), F.where(i, (uid[:80], payload, route, resp.status_code))
+
+
+# --- decision 1: the tenant name rule ------------------------------------------
+
+def _tenant_name_oracle(value) -> str:
+    """Written independently of tenant_access.valid_tenant_name: an ASCII string
+    whose lower-case form is one or more of [a-z0-9_], lower-cased; else ""."""
+    if not isinstance(value, str) or not value or not value.isascii():
+        return ""
+    low = value.lower()
+    return low if all(c in "abcdefghijklmnopqrstuvwxyz0123456789_" for c in low) else ""
+
+
+_TENANT_ALPHABET = "abcXYZ019_-.,= +\\\x00\n\téKİаK*:/"
+
+
+def _tenant_candidate(r):
+    kind = r.randrange(4)
+    if kind == 0:
+        return "".join(r.choice(_TENANT_ALPHABET) for _ in range(r.randint(0, 14)))
+    if kind == 1:
+        return r.choice(F.HOSTILE_STRINGS)
+    if kind == 2:
+        return F.hostile_json(r)
+    return r.choice(["acme\n", "ACME", "Acme-1", "acme_1", "a" * 5000, "Kcme", "default"])
+
+
+def test_fuzz_tenant_name_and_schema_name_match_the_oracle():
+    from share_service.schema import schema_name
+    from share_service.tenant_access import valid_tenant_name
+    r = F.rng("tenant_name")
+    for i in range(F.iterations()):
+        value = _tenant_candidate(r)
+        want = _tenant_name_oracle(value)
+        ctx = F.where(i, value)
+        assert valid_tenant_name(value) == want, ctx
+        if not value:
+            assert schema_name(value) == "tenant_default", ctx
+        elif want:
+            assert schema_name(value) == "tenant_" + want, ctx
+        else:
+            with pytest.raises(ValueError):
+                schema_name(value)
+
+
+def test_fuzz_get_caller_never_passes_an_unusable_x_tenant_through(monkeypatch):
+    from share_service import auth
+    secret = "fuzz-tenant-secret"
+    monkeypatch.setattr(token_revocation, "permits", lambda jti: True)
+    monkeypatch.setattr(token_revocation, "permits_user", lambda *a: True)
+    req = types.SimpleNamespace(app=types.SimpleNamespace(state=types.SimpleNamespace(
+        config=types.SimpleNamespace(jwt_secret=secret))), headers={}, client=None)
+    r = F.rng("get_caller_tenant")
+    for i in range(F.iterations()):
+        value = _tenant_candidate(r)
+        if not isinstance(value, str):
+            continue
+        want = _tenant_name_oracle(value.strip(" \t"))
+        head = _b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
+        roles = {want or "acme": ["users"]}
+        body = _b64(json.dumps({"sub": "jo", "tenant": "acme", "roles": roles,
+                                "exp": int(time.time()) + 600}).encode())
+        sig = hmac.new(secret.encode(), f"{head}.{body}".encode(), hashlib.sha256).digest()
+        bearer = f"Bearer {head}.{body}.{_b64(sig)}"
+        ctx = F.where(i, value)
+        if not value.strip(" \t"):
+            assert auth.get_caller(req, bearer, value).tenant == "acme", ctx
+        elif want:
+            assert auth.get_caller(req, bearer, value).tenant == want, ctx
+        else:
+            with pytest.raises(HTTPException) as e:
+                auth.get_caller(req, bearer, value)
+            assert e.value.status_code == 400, ctx

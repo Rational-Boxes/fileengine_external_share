@@ -39,6 +39,7 @@ group still holds it.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Optional
 
 try:                                    # ldap3 is absent in some unit-test envs
@@ -61,6 +62,34 @@ def escape_filter_value(value) -> str:
     return "".join(out)
 
 log = logging.getLogger(__name__)
+
+
+# --- tenant names taken from a request ------------------------------------------
+#
+# A tenant name that arrives on a request -- a Host label (after the
+# ``<tenant>-<interface>`` hyphen split), an ``X-Tenant`` header, a tenant query
+# or body field -- names a tenant only if it FULLY matches ``[a-z0-9_]+``: the
+# console's tenant-id rule (admin_master_control ``TENANT_ID``), as
+# webdav_bridge's ``extractTenantFromHostname`` applies it. The name goes into an
+# LDAP DN, a schema name and the core, so anything else fails closed at the door
+# and is never passed through. A value that is only a case variant is
+# lower-cased first. ASCII only: ``str.lower`` folds some non-ASCII letters onto
+# ASCII ones (KELVIN SIGN U+212A becomes ``k``), which would turn a different
+# string into a valid tenant. ``fullmatch``, never ``match``: ``$`` also matches
+# just before a trailing newline.
+TENANT_NAME = re.compile(r"[a-z0-9_]+")
+
+
+def valid_tenant_name(value) -> str:
+    """``value`` lower-cased if it is a usable tenant name, else ``""``.
+
+    ``""`` means "no usable tenant"; each door keeps its own fail-closed answer
+    for it (no tenant / the default for a Host label, a 4xx for an explicit
+    header). None may fall back to the raw value."""
+    if not isinstance(value, str) or not value.isascii():
+        return ""
+    name = value.lower()
+    return name if TENANT_NAME.fullmatch(name) else ""
 
 
 # --- reserved role names ------------------------------------------------------

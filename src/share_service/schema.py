@@ -25,9 +25,8 @@ DDL is idempotent (`CREATE TABLE IF NOT EXISTS` + `ADD COLUMN IF NOT EXISTS`) so
 """
 from __future__ import annotations
 
-import re
+from .tenant_access import valid_tenant_name
 
-_SAFE = re.compile(r"[^a-zA-Z0-9_]")
 
 # Link kinds (spec §5.1). Stored as SMALLINT so they are wire/DB-stable.
 KIND_FILE_DOWNLOAD = 0
@@ -94,9 +93,20 @@ def ensure_global_directory(conn) -> None:
 
 
 def schema_name(tenant: str) -> str:
-    """`tenant_<sanitized>`, mirroring the core's own schema naming so a human
-    reading two databases sees the same tenant spelled the same way."""
-    return "tenant_" + _SAFE.sub("_", (tenant or "default").strip().lower())
+    """`tenant_<name>`, mirroring the core's own schema naming so a human
+    reading two databases sees the same tenant spelled the same way.
+
+    The tenant must be a tenant name (``[a-z0-9_]+`` after lower-casing, see
+    tenant_access.valid_tenant_name); an empty one is the default tenant. Any
+    other value raises ``ValueError``. It used to be sanitised instead (every
+    other byte became ``_``), so distinct strings such as ``Acme-1`` and
+    ``acme_1`` shared one schema."""
+    if not tenant:
+        return "tenant_default"
+    name = valid_tenant_name(tenant)
+    if not name:
+        raise ValueError(f"not a tenant name: {tenant!r}")
+    return "tenant_" + name
 
 
 def _ddl(schema: str) -> list[str]:

@@ -45,6 +45,7 @@ from typing import Callable, Optional
 from . import core_client, db, links, media_client, preflight
 from .audit import get_emitter
 from .config import Config
+from .tenant_access import valid_tenant_name
 
 log = logging.getLogger("share_service.media_events")
 
@@ -104,9 +105,16 @@ class MediaEventConsumer:
     def handle(self, event: dict) -> bool:
         """Act on one event. True = done (ack); False = transient, retry later."""
         etype = event.get("type") or ""
-        tenant = event.get("tenant") or ""
+        raw_tenant = event.get("tenant") or ""
         file_uid = event.get("file_uid") or ""
+        if not raw_tenant:
+            return True
+        # A tenant that is not a tenant name has no share schema (schema_name
+        # refuses it), so no link of ours can be affected: done, not retried.
+        # Retrying would raise on every pending pass, forever.
+        tenant = valid_tenant_name(raw_tenant) if isinstance(raw_tenant, str) else ""
         if not tenant:
+            log.warning("media event for unusable tenant %r ignored", str(raw_tenant)[:80])
             return True
         if not file_uid and not (etype == "acl.changed" or etype.startswith("role.")):
             return True

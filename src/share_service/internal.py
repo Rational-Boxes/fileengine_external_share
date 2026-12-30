@@ -33,6 +33,7 @@ from fastapi import APIRouter, Header, HTTPException, Request, status
 
 from . import db, links
 from .config import Config
+from .tenant_access import valid_tenant_name
 
 router = APIRouter(prefix="/share/v1/internal")
 
@@ -54,7 +55,10 @@ def media_refs(file_uid: str, request: Request,
     require_internal(cfg, x_internal_auth)
     if not x_tenant:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "X-Tenant is required")
-    conn = db.connect_for_tenant(cfg, x_tenant, provision=True)
+    tenant = valid_tenant_name(x_tenant.strip(" \t"))
+    if not tenant:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid X-Tenant")
+    conn = db.connect_for_tenant(cfg, tenant, provision=True)
     try:
         live = links.live_media_links(conn, file_uid)
     finally:

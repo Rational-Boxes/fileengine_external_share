@@ -87,8 +87,10 @@ def connect_for_tenant(config: Config, tenant: str, provision: bool = False,
     instead of having one created, so anonymous requests can never drive DDL
     (an existing schema is still brought up to date, as for anyone else).
     """
-    conn = psycopg.connect(_dsn(config, readonly))
+    # Before connecting: an unusable tenant name raises ValueError here and
+    # must not leave an open connection behind.
     name = schema_name(tenant)
+    conn = psycopg.connect(_dsn(config, readonly))
     if existing_only and tenant not in _provisioned and not _schema_exists(conn, name):
         conn.close()
         raise TenantNotProvisioned(tenant)

@@ -36,6 +36,7 @@ from fastapi import Depends, Header, HTTPException, Request, status
 
 from .config import Config
 from .jwt_verify import identity_from_claims, verify_hs256
+from .tenant_access import valid_tenant_name
 from . import token_revocation
 
 
@@ -74,6 +75,17 @@ def get_caller(request: Request,
     passing authenticated browser (spec §7).
     """
     config: Config = request.app.state.config
+
+    # An explicit X-Tenant must be a tenant name ([a-z0-9_]+ after lower-casing,
+    # tenant_access.valid_tenant_name). One that is not is refused here, before
+    # it can reach a revocation key, the role map or a schema name — never
+    # passed through, and never swapped for the token's own tenant.
+    if x_tenant is not None and x_tenant.strip(" \t"):
+        x_tenant = valid_tenant_name(x_tenant.strip(" \t"))
+        if not x_tenant:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid X-Tenant")
+    else:
+        x_tenant = ""
 
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "bearer token required",
@@ -119,7 +131,12 @@ def get_caller(request: Request,
         raise HTTPException(status.HTTP_403_FORBIDDEN,
                             "not a member of the requested tenant")
     user, roles = got
-    tenant = x_tenant or claims.get("tenant") or "default"
+    # The token's own tenant is signed, but it names a schema too: one that is
+    # not a tenant name is refused like a tenant the caller is not a member of.
+    tenant = x_tenant or valid_tenant_name(claims.get("tenant") or "default")
+    if not tenant:
+        raise HTTPException(status.HTTP_403_FORBIDDEN,
+                            "not a member of the requested tenant")
     return Caller(user=user, tenant=tenant, roles=list(roles),
                   source_addr=client_addr(request))
 

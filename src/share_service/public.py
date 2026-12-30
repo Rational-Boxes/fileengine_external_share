@@ -71,6 +71,7 @@ from .ldap_roles import LdapUnavailable, UnknownUser, resolve_share_roles
 from . import notify
 from .notify import get_publisher
 from .schema import KIND_FILE_DOWNLOAD, KIND_FOLDER_DOWNLOAD, KIND_MEDIA, KIND_UPLOAD
+from .tenant_access import valid_tenant_name
 from .tenant_state import TenantStateGate
 
 log = logging.getLogger("share_service.public")
@@ -262,7 +263,14 @@ def _resolve(request: Request, link_uid: str, secret: Optional[str]):
     # An explicit X-Tenant still wins, for a caller that genuinely knows (tests,
     # and a future per-tenant edge). Otherwise the cross-tenant directory
     # answers it, and only then do we fall back to the default.
-    tenant = request.headers.get("x-tenant") or ""
+    explicit = (request.headers.get("x-tenant") or "").strip(" \t")
+    tenant = valid_tenant_name(explicit)
+    if explicit and not tenant:
+        # Not a tenant name, so no tenant can hold the link: the same uniform
+        # 404 (and audit) as a tenant with no schema. Never passed through.
+        _audit_denied(cfg, link_uid=link_uid, reason="unknown_tenant",
+                      tenant=cfg.default_tenant, addr=client_addr(request))
+        raise _deny()
     if not tenant:
         directory = db.connect_for_tenant(cfg, cfg.default_tenant, provision=True)
         try:
@@ -277,7 +285,7 @@ def _resolve(request: Request, link_uid: str, secret: Optional[str]):
     # create one. Audited under the default tenant, not the caller's string.
     try:
         conn = db.connect_for_tenant(cfg, tenant, provision=True, existing_only=True)
-    except db.TenantNotProvisioned:
+    except (db.TenantNotProvisioned, ValueError):   # ValueError: not a tenant name
         _audit_denied(cfg, link_uid=link_uid, reason="unknown_tenant",
                       tenant=cfg.default_tenant, addr=client_addr(request))
         raise _deny()
