@@ -13,13 +13,17 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Product bugs found by the 2026-12-30 fuzz pass, pinned STRICTLY.
+"""Product bugs found by the 2026-12-30 fuzz pass, now regression tests.
 
-Each test asserts the CORRECT behaviour and is marked ``xfail(strict=True)``:
-it fails today (that is the bug), and the day the product is fixed it passes,
-the strict xfail turns that into a failure, and whoever fixed it removes the
-marker (and the matching tolerance in test_fuzz_inputs.py). No product code was
-changed on this branch. See TESTING_REPORT.md.
+Each was pinned as a strict xfail and is fixed on fix/hardening-findings (see
+TESTING_REPORT.md, "Resolved"):
+
+* a huge ttl_days overflowed datetime -> 500 (now the 400 of any bad expiry);
+* a 422 echoing NaN / a lone surrogate could not be rendered -> 500 (app-level
+  validation handler drops the echoed input);
+* an anonymous X-Tenant provisioned a schema (public door opens existing
+  tenants only);
+* negative (or out-of-column-range) budgets were minted (now refused).
 """
 from __future__ import annotations
 
@@ -40,30 +44,26 @@ def _post_create(w, body):
                          headers={**w.auth, "Content-Type": "application/json"})
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "BUG: clamp_expiry does now + timedelta(days=ttl_days) unguarded; a ttl_days "
-    "past ~7e5 (or 2**63) raises OverflowError, which create_link (catching "
-    "ValueError only) turns into a 500 instead of the 400 every other bad expiry gets"))
 @pytest.mark.parametrize("ttl", [2**63, 10**9, -(10**6)])
 def test_huge_ttl_days_is_a_400_not_a_500(create_world, ttl):
     r = _post_create(create_world, {"kind": 0, "recipients": ["a@example.com"], "ttl_days": ttl})
     assert r.status_code == 400, (r.status_code, r.text[:200])
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "BUG: FastAPI's default 422 handler echoes the offending input; NaN/Infinity "
-    "cannot be rendered as JSON and a lone surrogate cannot be encoded as UTF-8, "
-    "so the 422 itself raises and the caller gets a 500 — on every route, "
-    "including the unauthenticated public door"))
 @pytest.mark.parametrize("raw", [
     '{"email": "\\ud800"}',                    # /verify needs `code`: 422 echoing a lone surrogate
     '{"email": "a@example.com", "code": NaN}',  # 422 echoing NaN
+    '{"email": "a@example.com", "code": Infinity}',
+    '{"\\udfff": 1}',                          # a lone surrogate in the loc (a key)
+    '{"email": "a@example.com", "code": ' + '[' * 400 + ']' * 400 + '}',  # deep input echoed
 ])
 def test_a_422_echoing_nan_or_a_lone_surrogate_is_not_a_500(cfg, raw):  # noqa: F811
     client = TestClient(create_app(cfg), raise_server_exceptions=False)
     r = client.post(f"/share/v1/public/{uuid.uuid4()}/verify?k=x", content=raw,
                     headers={"Content-Type": "application/json"})
     assert r.status_code in (404, 422), (r.status_code, r.text[:200])
+    if r.status_code == 422:
+        assert all("input" not in e for e in r.json()["detail"]), r.text[:200]
 
 
 def _tenant_schemas(cfg) -> set[str]:  # noqa: F811
@@ -72,11 +72,6 @@ def _tenant_schemas(cfg) -> set[str]:  # noqa: F811
         return {row[0] for row in cur.fetchall()}
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "BUG: public._resolve trusts a caller-supplied X-Tenant and calls "
-    "connect_for_tenant(..., provision=True), so an UNAUTHENTICATED request with "
-    "any X-Tenant creates that tenant's schema and tables (and grows the "
-    "in-process _provisioned set) — unbounded DDL driven by anonymous callers"))
 def test_an_anonymous_x_tenant_does_not_provision_a_schema(cfg, door):  # noqa: F811
     tenant = f"fuzzprobe{uuid.uuid4().hex[:10]}"
     before = _tenant_schemas(cfg)
@@ -91,19 +86,15 @@ def test_an_anonymous_x_tenant_does_not_provision_a_schema(cfg, door):  # noqa: 
         db._provisioned.discard(tenant)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "BUG: create_link validates max_uses (check_max_uses) and max_viewers but not "
-    "the other budgets; a negative max_bytes / max_files / max_file_bytes / "
-    "max_uses_per_recipient is accepted and minted, giving a link that is born "
-    "dead (e.g. uses_consumed < -1 never holds) — the pre-flight exists to refuse those"))
+@pytest.mark.parametrize("value", [-1, 2**63])   # born dead / past the BIGINT column
 @pytest.mark.parametrize("kind,field", [
     (0, "max_uses_per_recipient"), (0, "max_bytes"), (1, "max_files"), (1, "max_file_bytes"),
     (3, "max_bytes"),
 ])
-def test_negative_budgets_are_refused_before_the_preflight(create_world, kind, field):
-    body = {"kind": kind, "recipients": ["a@example.com"], field: -1}
+def test_negative_budgets_are_refused_before_the_preflight(create_world, kind, field, value):
+    body = {"kind": kind, "recipients": ["a@example.com"], field: value}
     if kind == 1:
         body["max_uses"] = 5
     r = _post_create(create_world, body)
-    assert not create_world.reached, f"{field}=-1 reached the pre-flight (validation accepted it)"
+    assert not create_world.reached, f"{field}={value} reached the pre-flight (validation accepted it)"
     assert r.status_code == 400 and REACHED not in r.text, (r.status_code, r.text[:200])

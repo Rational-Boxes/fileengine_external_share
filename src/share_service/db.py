@@ -64,16 +64,34 @@ def provision_tenant(config: Config, tenant: str) -> str:
     return name
 
 
+class TenantNotProvisioned(LookupError):
+    """``existing_only`` was asked for and the tenant has no schema."""
+
+
+def _schema_exists(conn, name: str) -> bool:
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (name,))
+        return cur.fetchone() is not None
+
+
 def connect_for_tenant(config: Config, tenant: str, provision: bool = False,
-                       readonly: bool = False):
+                       readonly: bool = False, existing_only: bool = False):
     """A connection whose ``search_path`` is the tenant's schema, then public.
 
     The schema is ensured on the first connection to a tenant in this process.
     A read-only connection never runs DDL — it may be pointed at a replica that
     cannot write, and the primary keeps the schema in sync.
+
+    ``existing_only`` is for unauthenticated callers, whose tenant string is
+    caller-supplied: a tenant without a schema raises ``TenantNotProvisioned``
+    instead of having one created, so anonymous requests can never drive DDL
+    (an existing schema is still brought up to date, as for anyone else).
     """
     conn = psycopg.connect(_dsn(config, readonly))
     name = schema_name(tenant)
+    if existing_only and tenant not in _provisioned and not _schema_exists(conn, name):
+        conn.close()
+        raise TenantNotProvisioned(tenant)
     if provision and not readonly and tenant not in _provisioned:
         with _provision_lock:
             if tenant not in _provisioned:   # another thread may have just done it

@@ -45,7 +45,7 @@ def _wire(monkeypatch, state, *, found=True):
         enabled=True, default_tenant="default"))
     monkeypatch.setattr(public, "get_emitter", lambda c: types.SimpleNamespace(available=True))
     monkeypatch.setattr(public.db, "connect_for_tenant",
-                        lambda c, t, provision=True: types.SimpleNamespace(close=lambda: None))
+                        lambda c, t, provision=True, **kw: types.SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(public.links, "get", lambda conn, uid: _Link())
     monkeypatch.setattr(public.links, "secret_matches", lambda s, h: True)
     monkeypatch.setattr(public, "_secret_hash", lambda conn, uid: b"")

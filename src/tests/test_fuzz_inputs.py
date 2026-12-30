@@ -101,8 +101,8 @@ def _random_requested(r):
 
 
 def _random_ttl(r):
-    # Magnitudes past ~7e5 days overflow datetime: that class is the known bug
-    # exercised by the _huge_ test below, so it is kept out of this oracle.
+    # Magnitudes past ~7e5 days overflow datetime: that class is exercised by
+    # the _huge_ test below, so it is kept out of this oracle.
     return r.choice([None, None, 0, 1, -1, 7, 30, 31, 90, 10**5, -(10**5)]
                     + [r.randint(-500, 500)])
 
@@ -141,15 +141,14 @@ def test_fuzz_clamp_expiry_is_none_or_future_and_capped(cfg):
 
 def test_fuzz_clamp_expiry_huge_ttl_is_refused_not_overflowed(cfg):
     """2**63 / 10**9 days. Anything other than a ValueError becomes a 500 at the
-    route (which catches ValueError only). KNOWN BUG — see
-    test_fuzz_found_bugs.test_huge_ttl_days_is_a_400_not_a_500: OverflowError
-    is tolerated here, and asserted as the bug there."""
+    route (which catches ValueError only) — the fixed overflow bug, see
+    test_fuzz_found_bugs.test_huge_ttl_days_is_a_400_not_a_500."""
     r = F.rng("clamp_expiry_huge")
     for i in range(min(F.iterations(), 50)):
         ttl = r.choice([2**63, 2**64, 10**9, 10**10, -(2**63), 999_999_999, 3_000_000, -(10**6)])
         try:
             got = links.clamp_expiry(cfg, None, ttl)
-        except (ValueError, OverflowError):
+        except ValueError:
             continue
         assert got <= NOW() + timedelta(days=cfg.max_ttl_days), F.where(i, ttl)
 
@@ -443,14 +442,6 @@ def test_fuzz_create_link_bodies_never_500_and_validation_holds(create_world):
         # must cope with); httpx's json= would refuse to encode them client-side.
         resp = w.client.post(f"/share/v1/nodes/{uuid.uuid4()}/links", content=json.dumps(body),
                              headers={**w.auth, "Content-Type": "application/json"})
-        if resp.status_code == 500:
-            # KNOWN BUGS, each pinned in test_fuzz_found_bugs.py:
-            #  - test_huge_ttl_days_is_a_400_not_a_500 (datetime overflow)
-            #  - test_a_422_echoing_nan_or_a_lone_surrogate_is_not_a_500
-            ttl = body.get("ttl_days")
-            huge_ttl = isinstance(ttl, int) and not isinstance(ttl, bool) and abs(ttl) > 10**5
-            assert huge_ttl or _unrenderable(body), F.where(i, (body, resp.text[:200]))
-            continue
         assert resp.status_code in (400, 403, 422), F.where(i, (body, resp.status_code, resp.text[:200]))
         if len(w.reached) > before:
             reached += 1
@@ -523,6 +514,4 @@ def test_fuzz_public_door_answers_the_uniform_404(door):
         resp = door.client.post("/share/v1/public/" + _q(uid or "x") + route
                                 + "?k=" + links.mint_secret(), content=json.dumps(payload),
                                 headers={"Content-Type": "application/json"})
-        if resp.status_code == 500 and _unrenderable(payload):
-            continue   # KNOWN BUG: test_a_422_echoing_nan_or_a_lone_surrogate_is_not_a_500
         assert resp.status_code in (404, 422), F.where(i, (uid[:80], payload, route, resp.status_code))

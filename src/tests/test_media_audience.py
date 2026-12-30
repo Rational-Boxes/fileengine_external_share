@@ -351,7 +351,10 @@ def test_a_thousand_viewers_are_one_write_per_debounce_window(w, side):
         audience.mark_dirty(conn, w.source)
     conn.close()
     assert _due(w) == []                                             # inside the window
-    _row(w, "UPDATE share_audience_dirty SET dirty_since = now() - interval '1 hour' "
+    # Older than every queued row, not just past the window: run_due takes the
+    # 50 oldest, and a shared dev schema can hold thousands of older leftovers.
+    _row(w, "UPDATE share_audience_dirty SET dirty_since = LEAST(now() - interval '1 hour', "
+            "(SELECT min(dirty_since) FROM share_audience_dirty) - interval '1 second') "
             "WHERE resource_uid = %s RETURNING 1", w.source)
     done = _due(w)
     assert len(done) == 1 and side.writes == 2                       # rollup + the link's

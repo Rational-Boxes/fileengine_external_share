@@ -272,7 +272,15 @@ def _resolve(request: Request, link_uid: str, secret: Optional[str]):
         finally:
             directory.close()
 
-    conn = db.connect_for_tenant(cfg, tenant, provision=True)
+    # The tenant string may be caller-supplied (X-Tenant), so only a tenant
+    # that already has a schema is opened: an anonymous request must never
+    # create one. Audited under the default tenant, not the caller's string.
+    try:
+        conn = db.connect_for_tenant(cfg, tenant, provision=True, existing_only=True)
+    except db.TenantNotProvisioned:
+        _audit_denied(cfg, link_uid=link_uid, reason="unknown_tenant",
+                      tenant=cfg.default_tenant, addr=client_addr(request))
+        raise _deny()
     try:
         link = links.get(conn, link_uid)
     except links.LinkNotFound:
