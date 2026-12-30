@@ -38,3 +38,60 @@ if os.path.isdir(_PY_IFACE) and _PY_IFACE not in sys.path:
 from share_service.config import load_dotenv  # noqa: E402
 
 load_dotenv(os.path.join(_REPO, ".env"))
+
+
+# --- the live gate ---------------------------------------------------------
+#
+# The `live` tests need the dev stack. Without it they used to ERROR in
+# fixtures (or FAIL as 401/503) rather than skip, so a run on a machine with the
+# stack down reported ~170 red results that said nothing about the code. They
+# now skip, and the reason names exactly which dependency was unreachable — not
+# a generic "no dev environment", which is the trap of a skip that names the
+# wrong cause. SHARE_LIVE_REQUIRED=1 turns the skip into a failure (CI, or a
+# run that must prove the live suites actually ran).
+
+import socket  # noqa: E402
+from urllib.parse import urlsplit  # noqa: E402
+
+import pytest  # noqa: E402
+
+_LIVE_DOWN: "list[str] | None" = None
+
+
+def _probe(host: str, port: int) -> "str | None":
+    try:
+        with socket.create_connection((host, int(port)), timeout=0.5):
+            return None
+    except OSError as e:
+        return f"{e.__class__.__name__}: {e}"
+
+
+def _live_unreachable() -> "list[str]":
+    global _LIVE_DOWN
+    if _LIVE_DOWN is None:
+        from share_service.config import Config
+        c = Config()
+        ldap = urlsplit(c.ldap_uri)
+        deps = [
+            ("core gRPC", c.grpc_host, c.grpc_port),
+            ("LDAP", ldap.hostname or "localhost", ldap.port or (636 if ldap.scheme == "ldaps" else 389)),
+            ("Postgres", c.pg_host, c.pg_port),
+            ("Redis", c.redis_host, c.redis_port),
+        ]
+        _LIVE_DOWN = []
+        for name, host, port in deps:
+            err = _probe(host, port)
+            if err:
+                _LIVE_DOWN.append(f"{name} {host}:{port} ({err})")
+    return _LIVE_DOWN
+
+
+def pytest_runtest_setup(item):
+    if item.get_closest_marker("live") is None:
+        return
+    down = _live_unreachable()
+    if down:
+        msg = "live suite needs the dev stack; unreachable: " + "; ".join(down)
+        if os.environ.get("SHARE_LIVE_REQUIRED") == "1":
+            pytest.fail(msg, pytrace=False)
+        pytest.skip(msg)

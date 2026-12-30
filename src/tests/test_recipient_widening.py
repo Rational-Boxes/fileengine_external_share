@@ -82,6 +82,36 @@ def conn(cfg):
     c.close()
 
 
+@pytest.fixture(autouse=True)
+def _no_redis_revocation(monkeypatch):
+    """The bearer check consults the Redis revocation denylist, which fails
+    CLOSED ("session revoked", 401) when Redis is down. These tests are about
+    the widening guard, not revocation (test_token_revocation.py owns that), so the
+    denylist is stubbed: without this every case here failed as a 401 whenever
+    Redis was absent, which read as an auth regression."""
+    from share_service import token_revocation
+    monkeypatch.setattr(token_revocation, "permits", lambda jti: True)
+    monkeypatch.setattr(token_revocation, "permits_user", lambda *a: True)
+    # Widening is audited fail-closed (Redis stream); a recorder stands in so a
+    # down Redis is not read as "the guard refused a live link".
+    from share_service import api as api_mod
+
+    class _Recorder:
+        available = True
+
+        def __init__(self):
+            self.events = []
+
+        def emit(self, **kw):
+            self.events.append(kw)
+            return True
+
+        def emit_or_raise(self, **kw):
+            self.events.append(kw)
+
+    monkeypatch.setattr(api_mod, "get_emitter", lambda c: _Recorder())
+
+
 @pytest.fixture
 def client(cfg) -> TestClient:
     return TestClient(create_app(cfg), raise_server_exceptions=False)

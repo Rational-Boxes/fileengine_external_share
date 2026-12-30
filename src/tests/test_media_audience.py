@@ -413,6 +413,8 @@ def test_erasing_an_address_clears_its_rows_and_rewrites_the_file(w, side):
     # Nothing in any version of either file still names the address (the core
     # keeps one version of a sidecar; the live suite checks the real core).
     for name in (audience.ROLLUP, audience.per_link_name(link)):
+        # Non-empty first: all() over no versions is vacuously true.
+        assert side.history(name), name
         assert all(gone.encode() not in v for v in side.history(name))
 
 

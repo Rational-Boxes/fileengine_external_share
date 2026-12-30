@@ -274,7 +274,10 @@ def test_claimed_and_open_are_refused_for_every_other_kind(world):
             r = world.client.post(f"/share/v1/nodes/{uuid.uuid4()}/links", headers=world.auth,
                                   json={"kind": kind, "recipients": ["a@example.com"],
                                         "access_mode": mode, "confirm_public": True})
+            # The refusal must be THIS rule, not some other 400 (e.g. a
+            # missing field) that would pass whatever the mode check did.
             assert r.status_code == 400, (kind, mode)
+            assert "only media links may be claimed or open" in r.text, (kind, mode, r.text)
 
 
 def test_an_unknown_mode_is_refused(world):

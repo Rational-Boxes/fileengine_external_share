@@ -79,6 +79,18 @@ def conn(cfg):
     c.close()
 
 
+@pytest.fixture(autouse=True)
+def _no_redis_revocation(monkeypatch):
+    """The bearer check consults the Redis revocation denylist, which fails
+    CLOSED ("session revoked", 401) when Redis is down. These tests are about
+    the console's status filter, not revocation (test_token_revocation.py owns that), so the
+    denylist is stubbed: without this every case here failed as a 401 whenever
+    Redis was absent, which read as an auth regression."""
+    from share_service import token_revocation
+    monkeypatch.setattr(token_revocation, "permits", lambda jti: True)
+    monkeypatch.setattr(token_revocation, "permits_user", lambda *a: True)
+
+
 @pytest.fixture
 def creator() -> str:
     return f"console-{uuid.uuid4().hex[:10]}@example.com"
@@ -146,6 +158,10 @@ def test_status_sql_matches_link_status(conn, creator):
         "revoked_and_expired": _mint(conn, creator),
         "blocked_and_exhausted": _mint(conn, creator, max_uses=1),
         "lock_lifted": _mint(conn, creator),
+        # A budgeted link with uses LEFT is active, not exhausted. Without one,
+        # an "exhausted" predicate that ignored uses_consumed agreed with
+        # Link.status() on every row here (mutant M25 survived).
+        "budget_left": _mint(conn, creator, max_uses=5),
         # A "no expiry" link (NULL expires_at) is live in every predicate, and
         # dies only by revocation or budget.
         "no_expiry": _mint(conn, creator, expires_at=None),
@@ -160,6 +176,7 @@ def test_status_sql_matches_link_status(conn, creator):
     _set(conn, made["revoked_and_expired"], "expires_at = now() - interval '1 minute'")
     _set(conn, made["blocked"], "locked_until = now() + interval '10 minutes'")
     _set(conn, made["exhausted"], "uses_consumed = 2")
+    _set(conn, made["budget_left"], "uses_consumed = 1")
     _set(conn, made["blocked_and_exhausted"], "uses_consumed = 1, locked_until = now() + interval '10 minutes'")
     _set(conn, made["lock_lifted"], "locked_until = now() - interval '1 minute'")
 
@@ -174,6 +191,8 @@ def test_status_sql_matches_link_status(conn, creator):
                for s in links.STATUSES) == len(made)
 
 
-def test_an_unknown_status_is_refused_not_answered_with_nothing(cfg, monkeypatch, creator):
+def test_an_unknown_status_is_refused_not_answered_with_nothing(cfg, conn, monkeypatch, creator):
+    # `conn` only for its skip: the route opens the tenant database before it
+    # validates `status`, so without Postgres this answered 500 and FAILED.
     r = _api(cfg, monkeypatch, 500, live="false", status="deleted", creator=creator)
     assert r.status_code == 400 and "revoked" in r.json()["detail"]
