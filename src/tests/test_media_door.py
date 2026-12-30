@@ -203,7 +203,15 @@ def w(cfg, monkeypatch):
                                          roles=["users"])
     monkeypatch.setattr(preflight, "check", check)
     monkeypatch.setattr(public, "_tenant_admits", lambda c, t: True)
-    for mod in (public, media_door):
+    # Owner routes check the Redis revocation denylist, which fails closed
+    # (401 "session revoked") with Redis down; revocation is test_token_revocation's.
+    from share_service import token_revocation
+    monkeypatch.setattr(token_revocation, "permits", lambda jti: True)
+    monkeypatch.setattr(token_revocation, "permits_user", lambda *a: True)
+    # api too: the owner-side remove route audits fail-closed, so with Redis
+    # down it answered 503 and its test measured the audit stream, not removal.
+    from share_service import api as api_mod
+    for mod in (public, media_door, api_mod):
         monkeypatch.setattr(mod, "get_emitter", lambda c: world.em)
     monkeypatch.setattr(media_door, "get_publisher",
                         lambda c: types.SimpleNamespace(

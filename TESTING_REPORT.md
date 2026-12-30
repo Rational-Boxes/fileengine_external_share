@@ -1,0 +1,160 @@
+# share_service — testing report (branch `test/hardening-mutation-fuzz`, 2026-12-30)
+
+Scope: a review of every test file for tests that cannot fail, a curated mutation
+harness, seeded fuzzing of the input boundaries, and pinning of the product bugs
+found. **No product code was changed** (`git diff master -- src/share_service` is empty).
+
+## How to run
+
+```bash
+# unit + DB-backed tests (the live suites skip, naming what is unreachable)
+PYTHONPATH=src python3 -m pytest src/tests
+# point the DB-backed tests at a Postgres (defaults: .env, localhost:5434)
+SHARE_PG_HOST=... SHARE_PG_PORT=... SHARE_PG_PASSWORD=... PYTHONPATH=src python3 -m pytest src/tests
+# make the live suites FAIL instead of skip when the stack is down (CI)
+SHARE_LIVE_REQUIRED=1 PYTHONPATH=src python3 -m pytest src/tests -m live
+# mutation harness (refuses to start if a target source file has uncommitted changes)
+python3 src/tests/mutation/run_mutations.py            # all, or: ... M04 M19 / --list
+MUTATION_EXCLUDE_TESTS='test_hardening_units|test_fuzz_' python3 src/tests/mutation/run_mutations.py
+# fuzz knobs (defaults: 200 iterations per target, seed 20261230; printed in every failure)
+FUZZ_ITERATIONS=1000 FUZZ_SEED=7 PYTHONPATH=src python3 -m pytest src/tests/test_fuzz_inputs.py
+```
+
+**Environment on the day.** The brief said Postgres :5434, LDAP :1389, Redis :6379
+and MinIO :9000 were up. They were not: nothing was listening on any of those ports
+and no `postgres-db-1` container existed (only other projects' look-alikes on
+:6432/:5435/:2389, which were not used). To run the DB-backed tests at all, a
+**throwaway** `postgres:16-alpine` container (`share-hardening-tmp-pg`, loopback
+:55434, `--rm`) was started for this work and removed at the end. The core,
+LDAP, Redis and ldap_manager were not available, so **no `live` test ran**.
+
+## Baseline vs after
+
+| run | passed | failed | errors | skipped | xfailed |
+|---|---|---|---|---|---|
+| baseline, as found (no Postgres/Redis/LDAP/core) | 275 | 14 | 145 | 155 | – |
+| baseline, `-m "not live"`, throwaway Postgres | 398 | 13 | 0 | 0 (178 deselected) | – |
+| after, throwaway Postgres | 449 | 0 | 0 | 178 | 11 |
+| after, no Postgres | 305 | 0 | 0 | 323 | 10 |
+
+The 178 skipped "after" are the live suites (165 by the new gate, naming core
+gRPC :50051, LDAP :1389 and Redis :6379 as unreachable; 13 by their own
+`FE_PASS`/`FE_ERASE_*` gates). **Not run:** every `test_live_*.py` (needs the dev core,
+LDAP, Redis, ldap_manager; `test_live_media_*` also a bridge session `FE_USER/FE_PASS`).
+
+## Short-circuit / mismeasurement findings
+
+| file:line (before) | problem | fix |
+|---|---|---|
+| `src/tests/conftest.py` (all `test_live_*.py`, 178 tests) | Live suites had no gate: with the stack down they **errored in fixtures or failed as 401/503** (145 errors + 13 failures), i.e. a red run that said nothing about the code. | `pytest_runtest_setup` probes core gRPC, LDAP, Postgres, Redis once and skips `live` tests with the exact unreachable dependencies in the reason; `SHARE_LIVE_REQUIRED=1` makes it a failure. Verified both ways. |
+| `test_admin_console_status_filter.py` (4 tests) | Docstring says "Postgres only"; actually needed **Redis** — the bearer check's revocation lookup fails closed, so every case failed `401 session revoked`, reading as an auth regression. | Autouse fixture stubs `token_revocation` (revocation is `test_token_revocation.py`'s job). |
+| `test_admin_console_status_filter.py:177` | `test_an_unknown_status_is_refused…` did not request the DB fixture, yet the route opens the DB first: without Postgres it **failed 500** instead of skipping. | Takes `conn` for its skip. |
+| `test_recipient_widening.py` (8 tests) | Same Redis dependency (401) and the add route **audits fail-closed** to Redis (503 "audit record could not be written"): "a live link can be widened" failed for the audit stream, not the guard. | Stub revocation + a recording emitter. |
+| `test_media_door.py` `w` fixture (+ `test_media_audience.py`, which reuses it) | Owner-side remove route needed Redis (revocation 401, audit 503): `test_the_remove_route_ends_…` and `test_revoking_projects_immediately` failed for that reason. | Stub revocation; route `api.get_emitter` to the world's recorder too. |
+| `test_media_audience.py:416` | `all(... for v in side.history(name))` is vacuously true for an empty version list. | Assert the history is non-empty first. |
+| `test_media_links.py:277` | "claimed/open refused for every other kind" accepted **any** 400 (e.g. a missing field). | Also asserts the specific refusal text. |
+| `test_admin_console_status_filter.py` `test_status_sql_matches_link_status` | No budgeted link with uses left, so an "exhausted" SQL predicate that ignored `uses_consumed` agreed with `Link.status()` on every row (mutant M25 survived). | Added a `max_uses=5, uses_consumed=1` row. |
+
+Reviewed and judged sound (no change): the `except Exception: pass` in
+`test_ldap_filter_escaping.py:86` (the following `_assert_escaped` requires a
+non-empty search list); loop-asserts over literal tuples in `test_media_door.py`,
+`test_link_origin.py`, `test_tenant_state.py`, `test_archive.py`; the two no-assert
+tests in `test_unlimited_uses.py` (they assert "does not raise").
+
+## Mutation results
+
+Harness: `src/tests/mutation/run_mutations.py`, cases in `src/tests/mutation/cases.py`.
+One mutant at a time, only the selected tests run, original bytes restored in a
+`finally` (plus atexit/signal handlers; stale `.pyc` removed, sha256 re-checked).
+A run where the selected tests only skipped is **NO-VERDICT, never "killed"**
+(checked: M24 with Postgres unreachable reports NO-VERDICT).
+
+**Before** (original tests only, full non-live suite, throwaway Postgres): 20/25
+killed; **survivors M04, M12, M19, M23, M25** (M24 counted with the Redis-stub fixture fix above; before it the widening tests failed whatever the guard did). **After**: 25/25 killed.
+
+| id | file | mutation | killing tests | result |
+|---|---|---|---|---|
+| M01 | `links.py` | check_max_uses: negative bound off by one (< 0 -> < -1) | `test_unlimited_uses.py`, `test_fuzz_inputs.py::…check_max_uses…` | killed |
+| M02 | `links.py` | check_max_uses: cap comparison > -> >= | `test_unlimited_uses.py` | killed |
+| M03 | `links.py` | check_max_uses: drop-box unlimited guard inverted to downloads | `test_unlimited_uses.py` | killed |
+| M04 | `links.py` | clamp_expiry: past-expiry check <= -> < (ttl_days=0 accepted) | `test_hardening_units.py` (new) | killed (survived before) |
+| M05 | `links.py` | clamp_expiry: cap dropped | `test_no_expiry.py` | killed |
+| M06 | `links.py` | clamp_expiry: no_expiry+explicit conflict or -> and | `test_no_expiry.py` | killed |
+| M07 | `links.py` | clamp_expiry: deployment no-expiry switch ignored | `test_no_expiry.py` | killed |
+| M08 | `links.py` | Link.status: revoked no longer wins | `test_link_liveness.py`, fuzz | killed |
+| M09 | `links.py` | is_exhausted: unlimited (0) treated as a budget | `test_link_liveness.py` | killed |
+| M10 | `links.py` | is_dead: exhausted dropped | `test_link_liveness.py` | killed |
+| M11 | `links.py` | is_expired: NULL expiry read as expired | `test_link_liveness.py` | killed |
+| M12 | `links.py` | split_token: empty uid/secret halves accepted | `test_hardening_units.py`, fuzz (new) | killed (survived before) |
+| M13 | `links.py` | secret_matches always True | fuzz, `test_hardening_units.py` (+ media suites) | killed |
+| M14 | `api.py` | _follow_links bound > -> >= | fuzz, `test_hardening_units.py` (+ media suites) | killed |
+| M15 | `api.py` | _follow_link: user:pass@ allowed | fuzz, `test_hardening_units.py` (+ media suites) | killed |
+| M16 | `api.py` | _follow_link: javascript:/data: allowed | fuzz, `test_hardening_units.py` (+ media suites) | killed |
+| M17 | `api.py` | _follow_link: title bound dropped | fuzz, `test_hardening_units.py` (+ media suites) | killed |
+| M18 | `api.py` | verified link without recipients accepted | fuzz, `test_hardening_units.py` (+ media suites) | killed |
+| M19 | `api.py` | recipient cap > -> >= | `test_hardening_units.py` (new) | killed (survived before) |
+| M20 | `api.py` | claimed/open allowed on non-media kinds | `test_media_links.py` | killed |
+| M21 | `api.py` | erasure gate widened to tenant_admin | `test_destruction_gate.py` | killed |
+| M22 | `tenant_access.py` | tenant absent from the roles map admitted | `test_tenant_membership_invariant.py` | killed |
+| M23 | `public.py` | public door: link status check dropped (revoked links redeem) | `test_hardening_units.py` (new) | killed (survived before) |
+| M24 | `api.py` | add_recipient: a dead link can be widened | `test_recipient_widening.py` | killed (needs Postgres) |
+| M25 | `links.py` | status filter: exhausted SQL ignores the budget | `test_admin_console_status_filter.py` (strengthened) | killed (survived before; needs Postgres) |
+
+Tests added to kill survivors: `src/tests/test_hardening_units.py` (split_token
+halves, exact secret match, ttl_days=0, explicit far expiry capped, exactly-5 /
+6 follow links, disguised/scripted URLs, exact title bound, recipient cap exact
+and dedup, a non-active link at the public door is the uniform 404).
+
+## Fuzz targets (`src/tests/test_fuzz_inputs.py`, helpers `_fuzz.py`)
+
+| target | iterations (default) | out-of-range classes | property | result |
+|---|---|---|---|---|
+| `links.check_max_uses` | 200 | negatives, 0, cap±1, 2**31/63/64, -(2**64), bogus kinds | refused **iff** the documented rule says so | pass |
+| `links.clamp_expiry` | 200 | past/now/9999-12-31/0001-01-01, naive, tz offsets, ttl ±1e5, 0, -1 | None only for an allowed lone no-expiry; else tz-aware, > now, ≤ cap; refusals justified | pass |
+| `clamp_expiry` huge ttl | ≤50 | 2**63, 2**64, 1e9, 1e10, -(2**63), -1e6 | ValueError or (known bug) OverflowError | pass (bug pinned) |
+| `split_token` | 200 | empty, dots, NUL, 100k, lone surrogates, traversal | round-trips or refuses exactly the shapeless | pass |
+| `secret_matches` | 200 | hostile strings, near-misses (+x, -1 char, case, NUL) | true only for the exact secret | pass |
+| `Link.status` / `is_dead` | 200 | max_uses -1/2**63, uses 2**63, past/future/NULL times | documented precedence; dead = revoked/expired/exhausted | pass |
+| `_follow_link` | 200 | schemes (javascript/data/ftp/none), user:pw@, ports 0/65536/-1/abc, spaces, NUL, 2100-char paths, homoglyph hosts, 121-char titles | accepted ⇒ http(s), host, no `@`, no control/space, ≤ bounds, title clean | pass |
+| `_follow_links` | 200 | 0, 4, 5, 6, 50, 10 000 entries | > 5 refused before validating | pass |
+| `POST /share/v1/nodes/{uid}/links` bodies | 200 | wrong-typed kind/recipients/ttl, NaN, 2**63, 100k display names, 500 recipients, deep JSON notes, bad origins | never 500 (except pinned bugs); a body reaching the pre-flight satisfies every validation invariant; ≥3 must reach it | pass |
+| public door `GET /share/v1/public/{uid}[/manifest\|/content]`, `POST …/identify\|verify\|session` | 100 + 60 | traversal (`%2E%2E`), NUL, invalid UTF-8 bytes, 3000-char ids/secrets, real uuid + wrong secret | always the uniform `{"error":"not_found"}` 404 (POST: 404/422), never 500 | pass (bug pinned) |
+
+Also run at FUZZ_ITERATIONS=1000 (seed 20261230) and 500 (seeds 7, 8, 11): green.
+
+## Product bugs found (pinned strictly in `src/tests/test_fuzz_found_bugs.py`)
+
+All are `xfail(strict=True, raises=AssertionError)`, so they flip to a failure when fixed.
+
+1. **Anonymous requests provision tenant schemas.** `public._resolve` trusts a
+   caller-supplied `X-Tenant` and calls `connect_for_tenant(..., provision=True)`:
+   an unauthenticated `GET /share/v1/public/<anything>` with `X-Tenant: <random>`
+   creates a schema plus all its tables (measured: 3 requests → 3 new schemas) and
+   grows the in-process `_provisioned` set. Unbounded DDL driven by anyone.
+   (Whether the edge strips client `X-Tenant` in production was not checked.)
+2. **Huge `ttl_days` is a 500.** `clamp_expiry` does `now + timedelta(days=ttl)`
+   unguarded; past ~7e5 days (or ±2**63) it raises OverflowError, which
+   `create_link` (catching ValueError only) turns into a 500.
+3. **NaN / lone surrogates turn a 422 into a 500 on every route**, including the
+   unauthenticated public door: FastAPI's default validation handler echoes the
+   input, which cannot be rendered (NaN is not JSON; a lone surrogate is not UTF-8).
+4. **Negative budgets are accepted at creation.** `max_bytes`, `max_files`,
+   `max_file_bytes`, `max_uses_per_recipient` are never range-checked (only
+   `max_uses` and `max_viewers` are), so `-1` mints a link that is born dead —
+   what the creation pre-flight exists to refuse.
+
+## Remaining gaps / recommendations
+
+- The live suites were not run (stack down) — run them with `SHARE_LIVE_REQUIRED=1`
+  once the dev stack is up. The mutation harness's DB-backed cases (M24, M25) need
+  Postgres; without one they are reported NO-VERDICT.
+- `max_uses_per_recipient` (INTEGER) and the BIGINT budgets are not bounded above:
+  2**31 / 2**63 would be a DB error (500) at insert. Not demonstrated end-to-end
+  (needs a core stub through `links.create`); worth an upper bound alongside bug 4.
+- `links.split_token` is not called anywhere in the service (only defined); the
+  fuzz target covers it as the documented parser.
+- A trailing-slash id at the public door gets Starlette's 307 before the uniform
+  404 (same for every id, so not an oracle); the media door already answers 404.
+- `schema_name` lower-cases and maps every non-alnum to `_`, so distinct tenant
+  strings can share a schema (`Acme-1` / `acme_1`); harmless while tenant ids are
+  constrained elsewhere, but bug 1 lets arbitrary strings reach it.
