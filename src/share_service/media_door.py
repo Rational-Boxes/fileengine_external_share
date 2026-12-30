@@ -73,6 +73,7 @@ from . import audience, db, links, notify, otp_client, playback, preflight, publ
 from .audit import AuditUnavailable, get_emitter
 from .auth import client_addr
 from .config import Config
+from .tenant_access import valid_tenant_name
 from .core_client import READ, for_creator
 from .media_meter import get_meter
 from .notify import get_publisher
@@ -945,11 +946,16 @@ def _serve(link_uid: str, request: Request, q: Optional[str], t: Optional[str], 
 def _tenant_for(cfg: Config, link_uid: str) -> str:
     directory = db.connect_for_tenant(cfg, cfg.default_tenant, provision=True)
     try:
-        return links.tenant_for_link(directory, link_uid) or cfg.default_tenant
+        tenant = links.tenant_for_link(directory, link_uid) or cfg.default_tenant
     except Exception:  # noqa: BLE001
         raise _deny()
     finally:
         directory.close()
+    # A directory row naming something that is not a tenant name has no schema
+    # to open: the uniform denial, not a 500 from schema_name.
+    if not valid_tenant_name(tenant):
+        raise _deny()
+    return valid_tenant_name(tenant)
 
 
 class _Flusher:

@@ -932,7 +932,12 @@ def clamp_expiry(cfg: Config, requested: Optional[datetime],
     if requested is not None:
         chosen = requested if requested.tzinfo else requested.replace(tzinfo=timezone.utc)
     elif ttl_days is not None:
-        chosen = now + timedelta(days=ttl_days)
+        try:
+            chosen = now + timedelta(days=ttl_days)
+        except OverflowError:
+            # Past datetime's range (|ttl| ~ 3e6 days, or past C int): the same
+            # refusal as any other unusable expiry, not a 500.
+            raise ValueError("ttl_days is out of range")
     else:
         chosen = now + timedelta(days=cfg.default_ttl_days)
     if chosen <= now:

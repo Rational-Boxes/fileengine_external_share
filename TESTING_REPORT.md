@@ -155,6 +155,104 @@ All are `xfail(strict=True, raises=AssertionError)`, so they flip to a failure w
   fuzz target covers it as the documented parser.
 - A trailing-slash id at the public door gets Starlette's 307 before the uniform
   404 (same for every id, so not an oracle); the media door already answers 404.
-- `schema_name` lower-cases and maps every non-alnum to `_`, so distinct tenant
+- **RESOLVED (decision 1, below).** `schema_name` lower-cases and maps every non-alnum to `_`, so distinct tenant
   strings can share a schema (`Acme-1` / `acme_1`); harmless while tenant ids are
   constrained elsewhere, but bug 1 lets arbitrary strings reach it.
+
+## Resolved (fix/hardening-findings, 2026-12-30)
+
+| bug | fix |
+|---|---|
+| 1 anonymous `X-Tenant` provisioned schemas (P0) | `db.connect_for_tenant(..., existing_only=True)` raises `TenantNotProvisioned` when the tenant has no schema (checked in `pg_namespace`, no DDL); `public._resolve` uses it and answers the uniform 404, audited as `unknown_tenant` under the **default** tenant (the caller's string is never used as an audit tenant). An existing schema is still migrated as before; authenticated / internal provisioning is unchanged. |
+| 2 huge `ttl_days` was a 500 | `links.clamp_expiry` maps `OverflowError` to the `ValueError` every bad expiry raises → **400** (the pinned test, and the existing refusal for `ttl_days=0`/past dates, use 400; FastAPI 422 is only for type errors). |
+| 3 NaN / lone surrogate turned a 422 into a 500 | `app._safe_validation_errors` + an app-level `RequestValidationError` handler: same `{"detail": [...]}` envelope, `input` dropped, `ctx`/`loc`/`msg` made UTF-8-safe and bounded. Covers deep-nested input too. |
+| 4 negative budgets accepted | `api._BUDGET_BOUNDS`: `max_uses`, `max_uses_per_recipient`, `max_files`, `max_viewers` in 0..2**31-1 and `max_bytes`, `max_file_bytes` in 0..2**63-1 (their column types), else 400 before the pre-flight. Also closes the "no upper bound → DB error" gap. `max_uses=0` stays unlimited for download kinds. |
+
+Tests: the four strict xfails in `src/tests/test_fuzz_found_bugs.py` are normal
+regression tests (plus `2**63` budgets, `Infinity`, a surrogate *key* and deep
+input cases); the bug tolerances in `test_fuzz_inputs.py` were removed.
+`test_public_tenant_gate.py`'s stub accepts the new keyword. Mutants M26–M29 added.
+
+`test_media_audience.py::test_a_thousand_viewers_are_one_write_per_debounce_window`
+was a harness fault exposed by the shared dev database: `run_due` takes the 50
+oldest dirty rows and the dev `tenant_default.share_audience_dirty` holds ~3600
+older leftovers (from 2026-12-16 on, not created by this work and not touched),
+so backdating by one hour never reached the head of the queue. The test now
+backdates to before the oldest queued row.
+
+**Results after the fixes** (dev Postgres :5434 / Redis :6379 / LDAP :1389 up,
+core :50051 and bridges down by instruction): **468 passed, 0 failed, 178 skipped**.
+The 178 skipped are every `test_live_*.py`: 165 by the gate naming core gRPC
+`localhost:50051` unreachable, 12 by `FE_PASS` and 1 by `FE_ERASE_*` (their own gates).
+Fuzz `test_fuzz_inputs.py` + `test_fuzz_found_bugs.py` at FUZZ_ITERATIONS=1000,
+seeds 20261230/7/8: green. Mutation harness: **29/29 killed**.
+
+## Decisions needed
+
+- None for these fixes. (Brief asked for 422 on a huge `ttl_days`; it is 400, the
+  status every other unusable expiry already gets and the pinned test asserted.)
+
+## Still open
+
+- Live suites not run (core and bridges down).
+- `links.split_token` unused; trailing-slash 307 at the public door.
+- PostgreSQL truncates identifiers at 63 bytes, so two tenant names over 56
+  characters that share a prefix would still share a schema. Decision 1 sets no
+  length cap; the console's own ids are at most 31 characters.
+- `SHARE_DEFAULT_TENANT` and `SHARE_RETENTION_TENANTS` are not checked against the
+  rule at startup. A bad value now fails at `schema_name` (the retention sweep logs
+  it and goes on to the next tenant) rather than being sanitised.
+- The dev `share_audience_dirty` backlog above is fixture debris that other tests
+  keep projecting (with failing sidecar writes); worth a cleanup by its owner.
+
+## Deploy notes
+
+- Public door: a request whose `X-Tenant` names a tenant with no share schema now
+  gets the uniform 404 instead of creating one (no legitimate link can live there).
+- Link creation: budgets outside 0..column max are 400 (negative ones used to be
+  minted; huge ones were a 500). Huge `ttl_days` is 400.
+- Every 422 body no longer carries the `input` field of each error. No env key changed.
+
+## Resolved: decision 1, the tenant name rule (2026-12-30)
+
+A tenant name taken from a request is a tenant only if it fully matches
+`[a-z0-9_]+` after lower-casing (the console's `TENANT_ID` rule, as webdav_bridge's
+`extractTenantFromHostname` applies it). The check is
+`tenant_access.valid_tenant_name`, added to the shared `tenant_access.py` and
+byte-identical across the Python doors. It is ASCII-only, because `str.lower` folds
+KELVIN SIGN onto `k`, and it uses `fullmatch`. Only HTTP whitespace (space and tab)
+is trimmed from a header. Each door keeps its existing fail-closed answer:
+
+| where | change |
+|---|---|
+| `auth.py` `get_caller` (owner API) | An `X-Tenant` that is not a tenant name is a **400** (`invalid X-Tenant`) before any revocation, role or schema lookup. A case variant is lower-cased. A token whose own `tenant` claim is unusable gets 403 ("not a member"). |
+| `internal.py` `/media-refs` | An unusable `X-Tenant` is a **400**, as a missing one already was. |
+| `public.py` `_resolve` | An unusable `X-Tenant` gets the **uniform 404**, audited `unknown_tenant` under the default tenant, and no schema is touched. A `ValueError` from `schema_name` is treated like `TenantNotProvisioned`. |
+| `media_door.py` `_tenant_for` | A directory row naming something that is not a tenant name is the uniform denial, not a 500. |
+| `media_events.py` `handle` | An event for an unusable tenant is done (acked, with a warning). It used to raise on every pending pass forever. |
+| `schema.py` `schema_name` | Refuses (`ValueError`) instead of sanitising. Empty is still `tenant_default`. This closes the `Acme-1`/`acme_1` collision. |
+| `db.py` `connect_for_tenant` | The schema name is computed before connecting, so a refusal leaves no open connection. |
+
+`urls.py` (`tenant_origin`) keeps its stricter DNS-label check. The tenant it gets is
+now always a tenant name.
+
+Tests: `src/tests/test_tenant_name_rule.py` (77, offline). New fuzz targets in
+`test_fuzz_inputs.py`, `test_fuzz_tenant_name_and_schema_name_match_the_oracle` and
+`test_fuzz_get_caller_never_passes_an_unusable_x_tenant_through`, check against an
+independent oracle. New mutants M30–M38.
+
+Results (dev Postgres :5434, Redis :6379 and LDAP :1389 up; core :50051 down by
+instruction): **547 passed, 0 failed, 178 skipped**. The skips are the same
+`test_live_*.py` gates as before (core unreachable, `FE_PASS`, `FE_ERASE_*`). Fuzz
+(`test_fuzz_inputs.py` + `test_fuzz_found_bugs.py`) at FUZZ_ITERATIONS=1000, seeds
+7 and 8: 31/31 pass. Mutation: **38/38 killed**.
+
+### Deploy notes (decision 1)
+
+- Owner and internal APIs: an `X-Tenant` that is not `[a-z0-9_]+` after
+  lower-casing is now a 400. Before, it was used as given, and `schema_name`
+  sanitised it. A mixed-case `X-Tenant` now resolves to the lower-case tenant.
+- Public door: an unusable `X-Tenant` gets the uniform 404 (audited `unknown_tenant`).
+- `SHARE_DEFAULT_TENANT` and `SHARE_RETENTION_TENANTS` must be tenant names. A
+  value like `my-tenant` used to be sanitised to `tenant_my_tenant`; it now fails.
+  Check the production values before deploying. No env key changed.

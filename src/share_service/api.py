@@ -58,6 +58,14 @@ class FollowLinkIn(BaseModel):
     title: Optional[str] = None
 
 
+_INT32_MAX = 2**31 - 1
+_INT64_MAX = 2**63 - 1
+# (field, largest storable value) — the column types in schema.py.
+_BUDGET_BOUNDS = (("max_uses", _INT32_MAX), ("max_uses_per_recipient", _INT32_MAX),
+                  ("max_bytes", _INT64_MAX), ("max_file_bytes", _INT64_MAX),
+                  ("max_files", _INT32_MAX), ("max_viewers", _INT32_MAX))
+
+
 class CreateLinkRequest(BaseModel):
     """Note there is no `resource_uid`: the target comes from the path, and for
     every later call from the stored row. Nor a `send_invite`: v1 sends no
@@ -565,6 +573,14 @@ def create_link(resource_uid: str, body: CreateLinkRequest, request: Request,
             links.check_max_uses(cfg, body.kind, body.max_uses)
         except ValueError as e:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
+    # Every other budget: a negative one mints a link born dead, and one past
+    # its column's range is a DB error at insert. 0 keeps meaning "no bound"
+    # (max_uses/max_viewers signs are refused above, with their own messages).
+    for field, top in _BUDGET_BOUNDS:
+        value = getattr(body, field)
+        if not 0 <= value <= top:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                                f"{field} must be between 0 and {top}")
 
     # --- gate 2 (per-resource) + the pre-flight ---------------------------
     # These are the same check: the pre-flight runs exactly what a redemption

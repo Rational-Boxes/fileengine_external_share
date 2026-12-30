@@ -33,7 +33,8 @@ import time
 from typing import Optional
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from . import api, core_client, db, internal, media_door, media_events, public, retention
@@ -44,6 +45,34 @@ from .config import Config, get_config
 __version__ = "0.1.0"
 
 log = logging.getLogger("share_service")
+
+
+def _json_safe_text(value) -> str:
+    """A string that encodes as UTF-8 whatever the caller sent (a lone
+    surrogate becomes its escape), bounded so an echo cannot be amplified."""
+    text = value if isinstance(value, str) else repr(value)
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")[:200]
+
+
+def _safe_validation_errors(errors) -> list:
+    """FastAPI's 422 body minus the parts that echo the caller's input.
+
+    The default handler renders ``input`` (and ``ctx``) verbatim, and NaN /
+    Infinity are not JSON, a lone surrogate is not UTF-8, and deep nesting
+    recurses — so the 422 itself raised and the caller got a 500, on every
+    route including the unauthenticated public door. ``input`` is dropped;
+    ``ctx`` values are kept as bounded text."""
+    out = []
+    for err in errors:
+        safe = {"type": _json_safe_text(err.get("type", "")),
+                "loc": [e if isinstance(e, int) else _json_safe_text(e)
+                        for e in err.get("loc", ())],
+                "msg": _json_safe_text(err.get("msg", ""))}
+        if isinstance(err.get("ctx"), dict):
+            safe["ctx"] = {_json_safe_text(k): _json_safe_text(v)
+                           for k, v in err["ctx"].items()}
+        out.append(safe)
+    return out
 
 
 def create_app(config: Config) -> FastAPI:
@@ -69,6 +98,12 @@ def create_app(config: Config) -> FastAPI:
     app.include_router(media_door.router)
     public.install_hardening(app)
     media_door.install_hardening(app)
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(request: Request, exc: RequestValidationError):  # noqa: ANN202
+        return JSONResponse({"detail": _safe_validation_errors(exc.errors())},
+                            status_code=422)
+
     return app
 
 

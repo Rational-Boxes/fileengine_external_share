@@ -101,8 +101,8 @@ def _random_requested(r):
 
 
 def _random_ttl(r):
-    # Magnitudes past ~7e5 days overflow datetime: that class is the known bug
-    # exercised by the _huge_ test below, so it is kept out of this oracle.
+    # Magnitudes past ~7e5 days overflow datetime: that class is exercised by
+    # the _huge_ test below, so it is kept out of this oracle.
     return r.choice([None, None, 0, 1, -1, 7, 30, 31, 90, 10**5, -(10**5)]
                     + [r.randint(-500, 500)])
 
@@ -141,15 +141,14 @@ def test_fuzz_clamp_expiry_is_none_or_future_and_capped(cfg):
 
 def test_fuzz_clamp_expiry_huge_ttl_is_refused_not_overflowed(cfg):
     """2**63 / 10**9 days. Anything other than a ValueError becomes a 500 at the
-    route (which catches ValueError only). KNOWN BUG — see
-    test_fuzz_found_bugs.test_huge_ttl_days_is_a_400_not_a_500: OverflowError
-    is tolerated here, and asserted as the bug there."""
+    route (which catches ValueError only) — the fixed overflow bug, see
+    test_fuzz_found_bugs.test_huge_ttl_days_is_a_400_not_a_500."""
     r = F.rng("clamp_expiry_huge")
     for i in range(min(F.iterations(), 50)):
         ttl = r.choice([2**63, 2**64, 10**9, 10**10, -(2**63), 999_999_999, 3_000_000, -(10**6)])
         try:
             got = links.clamp_expiry(cfg, None, ttl)
-        except (ValueError, OverflowError):
+        except ValueError:
             continue
         assert got <= NOW() + timedelta(days=cfg.max_ttl_days), F.where(i, ttl)
 
@@ -443,14 +442,6 @@ def test_fuzz_create_link_bodies_never_500_and_validation_holds(create_world):
         # must cope with); httpx's json= would refuse to encode them client-side.
         resp = w.client.post(f"/share/v1/nodes/{uuid.uuid4()}/links", content=json.dumps(body),
                              headers={**w.auth, "Content-Type": "application/json"})
-        if resp.status_code == 500:
-            # KNOWN BUGS, each pinned in test_fuzz_found_bugs.py:
-            #  - test_huge_ttl_days_is_a_400_not_a_500 (datetime overflow)
-            #  - test_a_422_echoing_nan_or_a_lone_surrogate_is_not_a_500
-            ttl = body.get("ttl_days")
-            huge_ttl = isinstance(ttl, int) and not isinstance(ttl, bool) and abs(ttl) > 10**5
-            assert huge_ttl or _unrenderable(body), F.where(i, (body, resp.text[:200]))
-            continue
         assert resp.status_code in (400, 403, 422), F.where(i, (body, resp.status_code, resp.text[:200]))
         if len(w.reached) > before:
             reached += 1
@@ -523,6 +514,77 @@ def test_fuzz_public_door_answers_the_uniform_404(door):
         resp = door.client.post("/share/v1/public/" + _q(uid or "x") + route
                                 + "?k=" + links.mint_secret(), content=json.dumps(payload),
                                 headers={"Content-Type": "application/json"})
-        if resp.status_code == 500 and _unrenderable(payload):
-            continue   # KNOWN BUG: test_a_422_echoing_nan_or_a_lone_surrogate_is_not_a_500
         assert resp.status_code in (404, 422), F.where(i, (uid[:80], payload, route, resp.status_code))
+
+
+# --- decision 1: the tenant name rule ------------------------------------------
+
+def _tenant_name_oracle(value) -> str:
+    """Written independently of tenant_access.valid_tenant_name: an ASCII string
+    whose lower-case form is one or more of [a-z0-9_], lower-cased; else ""."""
+    if not isinstance(value, str) or not value or not value.isascii():
+        return ""
+    low = value.lower()
+    return low if all(c in "abcdefghijklmnopqrstuvwxyz0123456789_" for c in low) else ""
+
+
+_TENANT_ALPHABET = "abcXYZ019_-.,= +\\\x00\n\téKİаK*:/"
+
+
+def _tenant_candidate(r):
+    kind = r.randrange(4)
+    if kind == 0:
+        return "".join(r.choice(_TENANT_ALPHABET) for _ in range(r.randint(0, 14)))
+    if kind == 1:
+        return r.choice(F.HOSTILE_STRINGS)
+    if kind == 2:
+        return F.hostile_json(r)
+    return r.choice(["acme\n", "ACME", "Acme-1", "acme_1", "a" * 5000, "Kcme", "default"])
+
+
+def test_fuzz_tenant_name_and_schema_name_match_the_oracle():
+    from share_service.schema import schema_name
+    from share_service.tenant_access import valid_tenant_name
+    r = F.rng("tenant_name")
+    for i in range(F.iterations()):
+        value = _tenant_candidate(r)
+        want = _tenant_name_oracle(value)
+        ctx = F.where(i, value)
+        assert valid_tenant_name(value) == want, ctx
+        if not value:
+            assert schema_name(value) == "tenant_default", ctx
+        elif want:
+            assert schema_name(value) == "tenant_" + want, ctx
+        else:
+            with pytest.raises(ValueError):
+                schema_name(value)
+
+
+def test_fuzz_get_caller_never_passes_an_unusable_x_tenant_through(monkeypatch):
+    from share_service import auth
+    secret = "fuzz-tenant-secret"
+    monkeypatch.setattr(token_revocation, "permits", lambda jti: True)
+    monkeypatch.setattr(token_revocation, "permits_user", lambda *a: True)
+    req = types.SimpleNamespace(app=types.SimpleNamespace(state=types.SimpleNamespace(
+        config=types.SimpleNamespace(jwt_secret=secret))), headers={}, client=None)
+    r = F.rng("get_caller_tenant")
+    for i in range(F.iterations()):
+        value = _tenant_candidate(r)
+        if not isinstance(value, str):
+            continue
+        want = _tenant_name_oracle(value.strip(" \t"))
+        head = _b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
+        roles = {want or "acme": ["users"]}
+        body = _b64(json.dumps({"sub": "jo", "tenant": "acme", "roles": roles,
+                                "exp": int(time.time()) + 600}).encode())
+        sig = hmac.new(secret.encode(), f"{head}.{body}".encode(), hashlib.sha256).digest()
+        bearer = f"Bearer {head}.{body}.{_b64(sig)}"
+        ctx = F.where(i, value)
+        if not value.strip(" \t"):
+            assert auth.get_caller(req, bearer, value).tenant == "acme", ctx
+        elif want:
+            assert auth.get_caller(req, bearer, value).tenant == want, ctx
+        else:
+            with pytest.raises(HTTPException) as e:
+                auth.get_caller(req, bearer, value)
+            assert e.value.status_code == 400, ctx
